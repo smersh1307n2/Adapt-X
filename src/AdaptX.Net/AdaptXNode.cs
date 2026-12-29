@@ -1523,11 +1523,11 @@ public sealed class AdaptXNode : IAsyncDisposable
     // Wire buffer layout offsets — computed dynamically in constructor from WASM profile.
     // (Desktop: MAX_PACKET=512, MISC_OFFSET=1800 | ESP32_SIM: MAX_PACKET=256, MISC_OFFSET=900)
     //
-    // adaptx_outgoing_t layout (packed):
-    //   data[MAX_PACKET]  @ offset 0
-    //   data_len[2]       @ offset MAX_PACKET
+    // adaptx_outgoing_t layout:
     //   addr[ADAPTX_ADDR_SIZE] @ offset 0
-    //   addr_len[1]       @ offset MAX_PACKET + 8
+    //   data[MAX_PACKET]       @ offset ADAPTX_ADDR_SIZE
+    //   data_len[2]            @ offset ADAPTX_ADDR_SIZE + MAX_PACKET
+    //   addr_len[1]            @ offset ADAPTX_ADDR_SIZE + MAX_PACKET + 2
     private const int OutgoingDataOffset    = 0; // data starts at byte 0
 
     // Collect outgoing packets while holding _coreLock, return them for sending.
