@@ -96,7 +96,9 @@ static bool run_core_smoke_test(void) {
     adaptx_stats_t stats;
     adaptx_get_stats(node, &stats);
 
-    const bool core_ok = stats.state == ADAPTX_STATE_ONLINE;
+    /* An isolated node transitions ONLINE -> DEGRADED at the end of tick.
+       DEGRADED is the expected stable state with zero neighbors. */
+    const bool core_ok = stats.state == ADAPTX_STATE_DEGRADED;
     ESP_LOGI(TAG, "core smoke: state=%u neighbors=%u stack_free=%u bytes",
              (unsigned)stats.state, (unsigned)stats.neighbor_count,
              (unsigned)uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t));
