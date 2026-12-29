@@ -251,7 +251,7 @@ int32_t adaptx_wire_read_join(const uint8_t* buf, uint16_t buf_len,
  * Entry: 16B holo_id + 2B rtt + 2B last_seen + 1B load + 1B curv + 1B flags + 1B subnet
  * ═══════════════════════════════════════════ */
 
-#define ADAPTX_NEIGHBOR_WIRE_SIZE 32  /* matches adaptx_neighbor_t on-wire */
+#define ADAPTX_NEIGHBOR_WIRE_SIZE       32  /* metadata-only legacy entry */
 
 int32_t adaptx_wire_write_neighbors(uint8_t* buf, uint16_t buf_len,
                                      uint32_t src_id,
@@ -304,6 +304,121 @@ int32_t adaptx_wire_read_neighbors(const uint8_t* buf, uint16_t buf_len,
         entries[i].flags      = buf[off + 22];
         entries[i].subnet_id  = buf[off + 23];
         entries[i].node_id_lo = read_u64(buf + off + 24);
+        off += ADAPTX_NEIGHBOR_WIRE_SIZE;
+    }
+
+    *out_count = count;
+    return off;
+}
+
+/* Address-bearing NEIGHBORS variant.
+ * Each entry is legacy 32-byte metadata followed by addr_len and an 18-byte
+ * endpoint slot. WITH_ADDRS is message-scoped; FIND_NODE_RSP uses the same
+ * flag for its own independent address-bearing format.
+ */
+int32_t adaptx_wire_write_neighbors_addrs(uint8_t* buf, uint16_t buf_len,
+                                           uint32_t src_id,
+                                           const adaptx_neighbor_t* entries,
+                                           const uint8_t addrs[][ADAPTX_ADDR_SIZE],
+                                           const uint8_t* addr_lens,
+                                           uint8_t count) {
+    int32_t off = adaptx_wire_write_header(buf, buf_len,
+                    ADAPTX_MSG_NEIGHBORS, ADAPTX_PKT_FLAG_WITH_ADDRS,
+                    ADAPTX_MAX_TTL, 0, src_id, 0);
+    if (off < 0 || buf_len < (uint16_t)(off + 1) || (count > 0 && !entries)) return -1;
+
+    uint16_t available = (uint16_t)(buf_len - (uint16_t)off - 1);
+    uint16_t used = 0;
+    uint8_t fit_count = 0;
+
+    /* Fit variable-length endpoint records. IPv4 uses 39B, IPv6 uses 51B;
+     * the packet limit, not the neighbor-table limit, decides the final count. */
+    for (uint8_t i = 0; i < count; i++) {
+        uint8_t al = (addrs && addr_lens) ? addr_lens[i] : 0;
+        if ((al != ADAPTX_ADDR_SIZE_V4 && al != ADAPTX_ADDR_SIZE_V6) ||
+            al > ADAPTX_ADDR_SIZE) al = 0;
+        uint16_t record_size = (uint16_t)(ADAPTX_NEIGHBOR_WIRE_ADDR_BASE_SIZE + al);
+        if (record_size > (uint16_t)(available - used)) break;
+        used = (uint16_t)(used + record_size);
+        fit_count++;
+    }
+
+    buf[off++] = fit_count;
+    for (uint8_t i = 0; i < fit_count; i++) {
+        write_u128(buf + off,      entries[i].holo_id);
+        write_u16(buf + off + 16,  entries[i].rtt_ema);
+        write_u16(buf + off + 18,  entries[i].last_seen);
+        buf[off + 20] = entries[i].load;
+        buf[off + 21] = (uint8_t)entries[i].curvature;
+        buf[off + 22] = entries[i].flags;
+        buf[off + 23] = entries[i].subnet_id;
+        write_u64(buf + off + 24,  entries[i].node_id_lo);
+
+        uint8_t al = (addrs && addr_lens) ? addr_lens[i] : 0;
+        if ((al != ADAPTX_ADDR_SIZE_V4 && al != ADAPTX_ADDR_SIZE_V6) ||
+            al > ADAPTX_ADDR_SIZE) al = 0;
+        buf[off + 32] = al;
+        if (al > 0) memcpy(buf + off + 33, addrs[i], al);
+        off += (int32_t)(ADAPTX_NEIGHBOR_WIRE_ADDR_BASE_SIZE + al);
+    }
+    return off;
+}
+
+int32_t adaptx_wire_read_neighbors_addrs(const uint8_t* buf, uint16_t buf_len,
+                                          adaptx_neighbor_t* entries,
+                                          uint8_t addrs[][ADAPTX_ADDR_SIZE],
+                                          uint8_t* addr_lens,
+                                          uint8_t max_count,
+                                          uint8_t* out_count) {
+    if (!buf || !entries || !out_count || buf_len < ADAPTX_HEADER_SIZE + 1) return -1;
+
+    if (!(buf[1] & ADAPTX_PKT_FLAG_WITH_ADDRS)) {
+        int32_t result = adaptx_wire_read_neighbors(buf, buf_len, entries, max_count, out_count);
+        if (result < 0) return result;
+        if (addrs && addr_lens) {
+            for (uint8_t i = 0; i < *out_count; i++) {
+                memset(addrs[i], 0, ADAPTX_ADDR_SIZE);
+                addr_lens[i] = 0;
+            }
+        }
+        return result;
+    }
+
+    uint8_t wire_count = buf[ADAPTX_HEADER_SIZE];
+    uint8_t count = wire_count > max_count ? max_count : wire_count;
+    int32_t off = ADAPTX_HEADER_SIZE + 1;
+
+    /* Parse every wire record even when the caller's output table is smaller,
+     * so truncated tails and invalid address lengths are never accepted. */
+    for (uint8_t i = 0; i < wire_count; i++) {
+        if ((uint32_t)off + ADAPTX_NEIGHBOR_WIRE_ADDR_BASE_SIZE > buf_len) return -1;
+        uint8_t al = buf[off + 32];
+        if (al != 0 && al != ADAPTX_ADDR_SIZE_V4 && al != ADAPTX_ADDR_SIZE_V6) return -1;
+        uint16_t record_size = (uint16_t)(ADAPTX_NEIGHBOR_WIRE_ADDR_BASE_SIZE + al);
+        if ((uint32_t)off + record_size > buf_len) return -1;
+
+        if (i < count) {
+            entries[i].holo_id    = read_u128(buf + off);
+            entries[i].rtt_ema    = read_u16(buf + off + 16);
+            entries[i].last_seen  = read_u16(buf + off + 18);
+            entries[i].load       = buf[off + 20];
+            entries[i].curvature  = (int8_t)buf[off + 21];
+            entries[i].flags      = buf[off + 22];
+            entries[i].subnet_id  = buf[off + 23];
+            entries[i].node_id_lo = read_u64(buf + off + 24);
+
+            if (addrs && addr_lens) {
+                memset(addrs[i], 0, ADAPTX_ADDR_SIZE);
+                addr_lens[i] = 0;
+                if (al > 0 && al <= ADAPTX_ADDR_SIZE) {
+                    memcpy(addrs[i], buf + off + 33, al);
+                    uint8_t any = 0;
+                    for (uint8_t k = 0; k < al; k++) any |= addrs[i][k];
+                    if (any) addr_lens[i] = al;
+                }
+            }
+        }
+        off += record_size;
     }
 
     *out_count = count;

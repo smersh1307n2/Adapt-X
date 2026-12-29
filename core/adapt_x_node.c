@@ -1286,21 +1286,24 @@ static void handle_neighbors(adaptx_node_t* node, const uint8_t* data, uint16_t 
                                const uint8_t* from_addr, uint8_t addr_len,
                                uint32_t now_ms) {
     adaptx_neighbor_t entries[ADAPTX_MAX_NEIGHBORS];
+    uint8_t entry_addrs[ADAPTX_MAX_NEIGHBORS][ADAPTX_ADDR_SIZE];
+    uint8_t entry_addr_lens[ADAPTX_MAX_NEIGHBORS];
+    uint8_t pinged[ADAPTX_MAX_NEIGHBORS] = {0};
     uint8_t count;
-    if (adaptx_wire_read_neighbors(data, len, entries, ADAPTX_MAX_NEIGHBORS, &count) < 0) return;
+    if (adaptx_wire_read_neighbors_addrs(data, len, entries, entry_addrs,
+                                          entry_addr_lens, ADAPTX_MAX_NEIGHBORS,
+                                          &count) < 0) return;
 
-    /* Entry zero is the responder itself (the JOIN->NEIGHBORS wire contract).
-     * Its UDP source address is authoritative because this packet arrived directly.
-     * Remaining entries are referrals only; never copy the responder address onto them. */
-    if (count > 0 && addr_len > 0 && addr_len <= ADAPTX_ADDR_SIZE &&
+    /* Entry zero is the responder itself. Its observed UDP source is authoritative. */
+    if (count > 0 && from_addr && addr_len > 0 && addr_len <= ADAPTX_ADDR_SIZE &&
         !ADAPTX_HOLO_EQ(entries[0].holo_id, node->holo_id)) {
         int32_t sender_idx = adaptx_nb_find(&node->neighbors, entries[0].holo_id);
         if (sender_idx < 0) {
             sender_idx = node_nb_add(node, entries[0].holo_id,
-                                       entries[0].node_id_lo,
-                                       entries[0].rtt_ema, entries[0].load,
-                                       entries[0].curvature, entries[0].flags,
-                                       entries[0].subnet_id);
+                                     entries[0].node_id_lo,
+                                     entries[0].rtt_ema, entries[0].load,
+                                     entries[0].curvature, entries[0].flags,
+                                     entries[0].subnet_id);
         } else {
             node->neighbors.entries[sender_idx].node_id_lo = entries[0].node_id_lo;
             node->neighbors.entries[sender_idx].rtt_ema = entries[0].rtt_ema;
@@ -1311,60 +1314,73 @@ static void handle_neighbors(adaptx_node_t* node, const uint8_t* data, uint16_t 
         }
         if (sender_idx >= 0) {
             memcpy(node->nb_addrs[sender_idx], from_addr, addr_len);
+            if (addr_len < ADAPTX_ADDR_SIZE)
+                memset(node->nb_addrs[sender_idx] + addr_len, 0, ADAPTX_ADDR_SIZE - addr_len);
             node->nb_addr_lens[sender_idx] = addr_len;
             adaptx_nb_touch(&node->neighbors, (uint8_t)sender_idx, uptime_sec(node, now_ms));
         }
     }
 
-    /* Entries after zero are referrals; their direct endpoints are not known yet. */
+    /* Admit only referrals that carry an endpoint; don't store unreachable entries. */
     for (uint8_t i = 1; i < count; i++) {
-        if (ADAPTX_HOLO_EQ(entries[i].holo_id, node->holo_id)) continue; /* Skip self */
+        if (ADAPTX_HOLO_EQ(entries[i].holo_id, node->holo_id)) continue;
+        uint8_t al = entry_addr_lens[i];
+        if ((al != ADAPTX_ADDR_SIZE_V4 && al != ADAPTX_ADDR_SIZE_V6) ||
+            al > ADAPTX_ADDR_SIZE) continue;
+
         int32_t idx = adaptx_nb_find(&node->neighbors, entries[i].holo_id);
+        uint8_t needs_address = (idx < 0 || node->nb_addr_lens[idx] == 0);
         if (idx < 0) {
-            /* Add neighbor without address — address will be learned via direct PING/PONG */
             idx = node_nb_add(node, entries[i].holo_id,
-                                 entries[i].node_id_lo,
-                                 entries[i].rtt_ema, entries[i].load,
-                                 entries[i].curvature, entries[i].flags, entries[i].subnet_id);
-            if (idx >= 0) {
-                /* No direct address yet — leave addr_len = 0 until we get a direct PONG */
-                node->nb_addr_lens[idx] = 0;
-            }
+                              entries[i].node_id_lo,
+                              entries[i].rtt_ema, entries[i].load,
+                              entries[i].curvature, entries[i].flags,
+                              entries[i].subnet_id);
         } else {
-            /* Update existing metadata but preserve the real direct address if known.
-             * Capability flags accumulate (OR) — gossip must not wipe JOIN-learned
-             * CAN_RELAY/GATEWAY bits. */
-            node->neighbors.entries[idx].rtt_ema   = entries[i].rtt_ema;
-            node->neighbors.entries[idx].load       = entries[i].load;
-            node->neighbors.entries[idx].curvature  = entries[i].curvature;
-            node->neighbors.entries[idx].flags     |= entries[i].flags;
+            node->neighbors.entries[idx].node_id_lo = entries[i].node_id_lo;
+            node->neighbors.entries[idx].rtt_ema = entries[i].rtt_ema;
+            node->neighbors.entries[idx].load = entries[i].load;
+            node->neighbors.entries[idx].curvature = entries[i].curvature;
+            node->neighbors.entries[idx].flags |= entries[i].flags;
+            node->neighbors.entries[idx].subnet_id = entries[i].subnet_id;
+        }
+
+        if (idx < 0) continue;
+        if (needs_address) {
+            memcpy(node->nb_addrs[idx], entry_addrs[i], al);
+            if (al < ADAPTX_ADDR_SIZE)
+                memset(node->nb_addrs[idx] + al, 0, ADAPTX_ADDR_SIZE - al);
+            node->nb_addr_lens[idx] = al;
+
+            /* Probe newly learned endpoints immediately to validate direct reachability. */
+            uint8_t ping_buf[64];
+            int32_t ping_len = adaptx_wire_write_ping(ping_buf, sizeof(ping_buf),
+                                truncate_id(node->node_id), now_ms, node->node_id.lo);
+            if (ping_len > 0) {
+                outbox_push_ctrl(node, node->nb_addrs[idx], node->nb_addr_lens[idx],
+                                 ping_buf, (uint16_t)ping_len);
+                pinged[idx] = 1;
+            }
         }
     }
 
-    /* Update ring successor after adding neighbors */
     adaptx_chord_update_successor(&node->neighbors);
 
     if (node->state == ADAPTX_STATE_INIT ||
         node->state == ADAPTX_STATE_JOINING ||
         node->state == ADAPTX_STATE_DISCOVERING ||
         node->state == ADAPTX_STATE_ONLINE) {
-        /* Got neighbors — go ONLINE regardless of current state */
         if (node->state != ADAPTX_STATE_ONLINE)
             node->state = ADAPTX_STATE_ONLINE;
 
-        /* Only ping neighbors we have a direct address for.
-         * Neighbors from NEIGHBORS packets without direct addr_len>0 are skipped —
-         * they will get their address populated when they respond to a direct PING
-         * (sent via sender as intermediary is not reliable). */
         uint8_t ping_batch = node->neighbors.count < 8 ? node->neighbors.count : 8;
         for (uint8_t pi = 0; pi < ping_batch; pi++) {
             uint8_t i = (node->finger_probe_idx + pi) % node->neighbors.count;
-            if (node->nb_addr_lens[i] > 0) {
+            if (node->nb_addr_lens[i] > 0 && !pinged[i]) {
                 uint8_t buf[64];
                 int32_t ping_len = adaptx_wire_write_ping(buf, sizeof(buf),
                                     truncate_id(node->node_id), now_ms, node->node_id.lo);
                 if (ping_len > 0) {
-                    /* PING is a control packet (~40B) — use ctrl outbox */
                     outbox_push_ctrl(node, node->nb_addrs[i], node->nb_addr_lens[i],
                                      buf, (uint16_t)ping_len);
                 }
@@ -1373,7 +1389,6 @@ static void handle_neighbors(adaptx_node_t* node, const uint8_t* data, uint16_t 
         node->finger_probe_idx = (node->finger_probe_idx + ping_batch) % (node->neighbors.count + 1);
     }
 }
-
 /* Record an authoritative address for a peer we just heard DIRECTLY.
  * Direct UDP packets carry the true origin in from_addr (unlike ROUTE-unwrapped
  * ones, where from_addr is the last hop). Mirrors MSG_JOIN address learning —
@@ -2430,9 +2445,19 @@ void adaptx_on_receive(adaptx_node_t* node,
                                           &joiner_node_id, &joiner_holo_id,
                                           &joiner_dev_class) >= 0) {
                     uint64_t key = joiner_node_id.lo ? joiner_node_id.lo : joiner_node_id.hi;
-                    if (key != 0)
+                    if (key != 0) {
                         adaptx_node_map_update(node, key, joiner_holo_id,
                                                (uint16_t)(now_ms / 1000));
+                        /* Keep the endpoint array aligned if JOIN insertion evicts a full-table slot. */
+                        int32_t joiner_idx = node_nb_add(node, joiner_holo_id, joiner_node_id.lo,
+                                                        0, 0, 0, adaptx_dc_cap_flags(joiner_dev_class), 0);
+                        if (joiner_idx >= 0 && from_addr && addr_len > 0 && addr_len <= ADAPTX_ADDR_SIZE) {
+                            memcpy(node->nb_addrs[joiner_idx], from_addr, addr_len);
+                            if (addr_len < ADAPTX_ADDR_SIZE)
+                                memset(node->nb_addrs[joiner_idx] + addr_len, 0, ADAPTX_ADDR_SIZE - addr_len);
+                            node->nb_addr_lens[joiner_idx] = addr_len;
+                        }
+                    }
                 }
             }
             /* Respond with our NEIGHBORS list */
@@ -2442,6 +2467,8 @@ void adaptx_on_receive(adaptx_node_t* node,
                 &node->neighbors, node->holo_id, node->node_id,
                 (uint8_t)node->device_class,
                 data, len, from_addr, addr_len,
+                (const uint8_t (*)[ADAPTX_ADDR_SIZE])node->nb_addrs,
+                node->nb_addr_lens,
                 resp_buf, sizeof(resp_buf), &resp_len);
             if (rc == 0 && resp_len > 0) {
                 outbox_push(node, from_addr, addr_len, resp_buf, resp_len);

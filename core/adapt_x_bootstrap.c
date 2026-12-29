@@ -47,6 +47,8 @@ int32_t adaptx_bootstrap_handle_join(
     uint8_t my_device_class,
     const uint8_t* join_data, uint16_t join_len,
     const uint8_t* from_addr, uint8_t addr_len,
+    const uint8_t neighbor_addrs[][ADAPTX_ADDR_SIZE],
+    const uint8_t* neighbor_addr_lens,
     uint8_t* out_buf, uint16_t out_buf_len,
     uint16_t* out_len)
 {
@@ -87,22 +89,33 @@ int32_t adaptx_bootstrap_handle_join(
     combined[0].subnet_id = 0;
     combined[0].last_seen = 0;
     combined[0].node_id_lo = my_node_id.lo;
+    uint8_t combined_addrs[ADAPTX_MAX_NEIGHBORS + 1][ADAPTX_ADDR_SIZE];
+    uint8_t combined_addr_lens[ADAPTX_MAX_NEIGHBORS + 1];
+    memset(combined_addrs, 0, sizeof(combined_addrs));
+    memset(combined_addr_lens, 0, sizeof(combined_addr_lens));
+
     uint8_t combined_count = 1;
+    /* Only advertise referrals with a usable endpoint. Address-less entries
+     * cannot be contacted and would waste the receiver's limited neighbor slots. */
     for (uint8_t ci = 0; ci < my_table->count && combined_count < ADAPTX_MAX_NEIGHBORS + 1; ci++) {
-        combined[combined_count++] = my_table->entries[ci];
+        if (ADAPTX_HOLO_EQ(my_table->entries[ci].holo_id, joiner_holo_id)) continue;
+        uint8_t al = neighbor_addr_lens ? neighbor_addr_lens[ci] : 0;
+        if ((al != ADAPTX_ADDR_SIZE_V4 && al != ADAPTX_ADDR_SIZE_V6) ||
+            al > ADAPTX_ADDR_SIZE || !neighbor_addrs) continue;
+
+        combined[combined_count] = my_table->entries[ci];
+        memcpy(combined_addrs[combined_count], neighbor_addrs[ci], al);
+        combined_addr_lens[combined_count] = al;
+        combined_count++;
     }
 
-    /* Compute max entries based on current wire sizes (header + 1B count + N×entry_size) */
-    uint16_t header_and_count = (uint16_t)(ADAPTX_HEADER_SIZE + 1);
-    uint8_t max_entries = 0;
-    if (out_buf_len > header_and_count) {
-        max_entries = (uint8_t)((out_buf_len - header_and_count) / sizeof(adaptx_neighbor_t));
-    }
-    if (max_entries > combined_count) max_entries = combined_count;
-    int32_t nb_len = adaptx_wire_write_neighbors(out_buf, out_buf_len,
-                                                  src_id,
-                                                  combined,
-                                                  max_entries);
+    /* The wire encoder fits as many variable-length IPv4/IPv6 referrals as
+     * the actual response buffer permits for this platform profile. */
+    int32_t nb_len = adaptx_wire_write_neighbors_addrs(out_buf, out_buf_len,
+                                                        src_id, combined,
+                                                        (const uint8_t (*)[ADAPTX_ADDR_SIZE])combined_addrs,
+                                                        combined_addr_lens,
+                                                        combined_count);
     if (nb_len < 0) return -1;
 
     *out_len = (uint16_t)nb_len;
