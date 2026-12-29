@@ -6,6 +6,14 @@
 #include "adapt_x.h"
 #include <string.h>
 
+/* Keep the core linkable in freestanding WASM builds (-nostdlib). */
+static uint8_t ax_bytes_equal(const uint8_t* a, const uint8_t* b, uint8_t len) {
+    for (uint8_t i = 0; i < len; i++) {
+        if (a[i] != b[i]) return 0;
+    }
+    return 1;
+}
+
 void adaptx_nat_classify_init(adaptx_nat_classify_t* nc) {
     if (!nc) return;
     memset(nc, 0, sizeof(adaptx_nat_classify_t));
@@ -319,7 +327,7 @@ uint8_t adaptx_addr_eq(const uint8_t* a, uint8_t al, const uint8_t* b, uint8_t b
         memcpy(nb, b + 12, 6); nbl = 6;
     }
     if (nal != nbl) return 0;
-    return (memcmp(na, nb, nal) == 0) ? 1u : 0u;
+    return ax_bytes_equal(na, nb, nal);
 }
 
 uint8_t adaptx_addr_same_subnet(const uint8_t* a, uint8_t al, const uint8_t* b, uint8_t bl) {
@@ -333,7 +341,7 @@ uint8_t adaptx_addr_same_subnet(const uint8_t* a, uint8_t al, const uint8_t* b, 
         return (ap[0] == bp[0] && ap[1] == bp[1] && ap[2] == bp[2]) ? 1u : 0u; /* /24 */
     }
     if ((apl == 16 || apl == 18) && (bpl == 16 || bpl == 18)) {
-        return (memcmp(ap, bp, 8) == 0) ? 1u : 0u; /* /64 */
+        return ax_bytes_equal(ap, bp, 8); /* /64 */
     }
     return 0;
 }
