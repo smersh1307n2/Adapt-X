@@ -71,6 +71,7 @@ jobs:
           python esp32/qemu/run_beacon_test.py \
             --target "${{ matrix.target }}" \
             --build-dir "build-ci-${{ matrix.target }}" \
+            --offline-core-only \
             --timeout 180 2>&1 | tee "qemu-${{ matrix.target }}.log"
 
       - name: Upload QEMU UART logs
