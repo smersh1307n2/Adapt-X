@@ -46,13 +46,14 @@ jobs:
       - name: Run WAN bootstrap node for four minutes
         env:
           ADAPTX_TRACKER_REFRESH_OVERRIDE_SECONDS: 60
+          ADAPTX_TRACKER_SWARM_ID: adaptx-wan-app-probe-v2
         shell: bash
         run: |
           set +e
           timeout --signal=INT --kill-after=10s 240s bash -c '
             {
               printf "beacon\\nnode B007000000000002\\n"
-              sleep 90
+              sleep 120
               printf "send 1B1784FB8C086CDD2D386E202C362EEB ADAPTX-WAN-ACTIONS-TO-LOCAL\\n"
               sleep 120
             } | dotnet run --project src/AdaptX.Demo/AdaptX.Demo.csproj --configuration Release --no-build

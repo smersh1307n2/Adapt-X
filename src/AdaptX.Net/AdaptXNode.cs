@@ -351,11 +351,10 @@ public sealed class AdaptXNode : IAsyncDisposable
             _lastTrackerAttemptEndpoint = stunEndpoint;
             if (result.Succeeded)
                 _lastTrackerEndpoint = stunEndpoint;
+            int refreshSeconds = ResolveTrackerRefreshSeconds(result.Succeeded ? result.RefreshIntervalSeconds : 60);
             Console.WriteLine(
                 $"[Tracker] STUN {stunEndpoint} announced; peers={result.Peers.Count}, newCandidates={added}, " +
-                $"refresh={result.RefreshIntervalSeconds}s, trackerOk={result.Succeeded}");
-
-            int refreshSeconds = ResolveTrackerRefreshSeconds(result.Succeeded ? result.RefreshIntervalSeconds : 60);
+                $"refresh={refreshSeconds}s (tracker={result.RefreshIntervalSeconds}s), trackerOk={result.Succeeded}");
             _trackerRefreshTask = Task.Run(
                 () => TrackerRefreshLoopAsync(refreshSeconds, _cts.Token));
         }
@@ -489,8 +488,9 @@ public sealed class AdaptXNode : IAsyncDisposable
                 refreshSeconds = ResolveTrackerRefreshSeconds(result.Succeeded ? result.RefreshIntervalSeconds : 60);
                 nextRefresh = DateTime.UtcNow.AddSeconds(refreshSeconds);
 
-                if (added > 0)
-                    Console.WriteLine($"[Tracker] Refresh discovered {added} new peer(s).");
+                Console.WriteLine(
+                    $"[Tracker] Refresh endpoint={current}, peers={result.Peers.Count}, " +
+                    $"newCandidates={added}, next={refreshSeconds}s, trackerOk={result.Succeeded}");
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
