@@ -174,6 +174,8 @@ static bool test_esp32_neighbor_churn(void) {
         return false;
 
     ESP_LOGI(TAG, "PASS: ESP32 neighbor churn (middle removal, re-add, full eviction, expiry, Bloom)");
+    ESP_LOGI(TAG, "STACK after neighbor churn: free=%u bytes",
+             (unsigned)uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t));
     return true;
 }
 
@@ -183,9 +185,15 @@ static bool run_core_smoke_test(void) {
         ESP_LOGE(TAG, "FAIL: ESP32 neighbor churn tests");
         return false;
     }
+    ESP_LOGI(TAG, "STACK before core create: free=%u bytes",
+             (unsigned)uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t));
     const uint32_t heap_before = esp_get_free_heap_size();
+    ESP_LOGI(TAG, "CORE stage: create node A");
     adaptx_node_t *a = adaptx_create_parts(0xA001u, 0, ADAPTX_DEV_MCU_STD);
+    ESP_LOGI(TAG, "CORE stage: create node A returned %p", (void *)a);
+    ESP_LOGI(TAG, "CORE stage: create node B");
     adaptx_node_t *b = adaptx_create_parts(0xB001u, 0, ADAPTX_DEV_MCU_STD);
+    ESP_LOGI(TAG, "CORE stage: create node B returned %p", (void *)b);
     if (!a || !b) {
         ESP_LOGE(TAG, "FAIL: core node allocation (a=%p b=%p)", (void *)a, (void *)b);
         if (a) adaptx_destroy(a);
@@ -193,9 +201,13 @@ static bool run_core_smoke_test(void) {
         return false;
     }
 
+    ESP_LOGI(TAG, "CORE stage: add seeds");
     adaptx_add_seed(a, ADDR_B, ADAPTX_ADDR_SIZE);
     adaptx_add_seed(b, ADDR_A, ADAPTX_ADDR_SIZE);
+    ESP_LOGI(TAG, "CORE stage: seeds added; stack free=%u bytes",
+             (unsigned)uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t));
     uint32_t frames = 0;
+    ESP_LOGI(TAG, "CORE stage: start tick loop");
     for (uint32_t step = 0; step < 6000u; ++step) {
         uint32_t now_ms = step * 10u;
         adaptx_tick(a, now_ms);
@@ -205,6 +217,7 @@ static bool run_core_smoke_test(void) {
         if ((step % 100u) == 0u) vTaskDelay(pdMS_TO_TICKS(1));
     }
 
+    ESP_LOGI(TAG, "CORE stage: tick loop complete");
     adaptx_stats_t sa, sb;
     adaptx_get_stats(a, &sa);
     adaptx_get_stats(b, &sb);
