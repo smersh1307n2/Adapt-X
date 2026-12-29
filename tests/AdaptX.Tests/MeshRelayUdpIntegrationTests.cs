@@ -66,6 +66,58 @@ public sealed class MeshRelayUdpIntegrationTests
     }
 
     [Fact]
+    public async Task RelayFailure_DoesNotDeliverSubsequentPackets()
+    {
+        await using var source = new AdaptXNode(CreateOptions(0xA201, deviceClass: 1));
+        var relay = new AdaptXNode(CreateOptions(0xB201, deviceClass: 4));
+        await using var target = new AdaptXNode(CreateOptions(0xC201, deviceClass: 1));
+
+        try
+        {
+            Assert.True(source.AddSeed(relay.LocalEndpoint!));
+            Assert.True(relay.AddSeed(source.LocalEndpoint!));
+            Assert.True(relay.AddSeed(target.LocalEndpoint!));
+            Assert.True(target.AddSeed(relay.LocalEndpoint!));
+
+            await WaitUntilAsync(
+                () => relay.CanRoute(source.HoloId) && relay.CanRoute(target.HoloId),
+                TimeSpan.FromSeconds(8));
+
+            int established = 0;
+            await WaitUntilAsync(() =>
+            {
+                established = source.RelayEstablish(target.HoloId);
+                return established > 0;
+            }, TimeSpan.FromSeconds(8));
+            Assert.True(established > 0);
+
+            // First prove the path is live before simulating relay loss.
+            var firstDelivery = NewMessageSource();
+            target.MessageReceived += message => firstDelivery.TrySetResult(message.Payload);
+            byte[] firstPayload = System.Text.Encoding.UTF8.GetBytes("before-relay-loss");
+            Assert.True(source.RelaySend(target.HoloId, BuildAppFrame(source, firstPayload)) > 0);
+            Assert.Equal(firstPayload,
+                await firstDelivery.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+
+            // Stop the intermediate UDP node. A successful local enqueue is
+            // not proof of delivery; the receiver must remain silent.
+            await relay.DisposeAsync();
+
+            var afterFailure = NewMessageSource();
+            target.MessageReceived += message => afterFailure.TrySetResult(message.Payload);
+            byte[] secondPayload = System.Text.Encoding.UTF8.GetBytes("after-relay-loss");
+            Assert.True(source.RelaySend(target.HoloId, BuildAppFrame(source, secondPayload)) > 0);
+            await Task.Delay(750);
+            Assert.False(afterFailure.Task.IsCompleted,
+                "Target received a packet after the relay node had stopped.");
+        }
+        finally
+        {
+            await relay.DisposeAsync();
+        }
+    }
+
+    [Fact]
     public async Task EdgeRouter_IsNotAdvertisedAsTransitRelay()
     {
         await using var source = new AdaptXNode(CreateOptions(0xA101, deviceClass: 1));
