@@ -1,2 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-FileCopyrightText: Copyright (c) 2026 Smersh
+
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ=240
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y

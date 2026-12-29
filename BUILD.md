@@ -9,7 +9,7 @@ SPDX-FileCopyrightText: Copyright (c) 2026 Smersh
 
 ### Обязательно
 - **.NET SDK 9.0+** — [https://dotnet.microsoft.com/download](https://dotnet.microsoft.com/download)
-- **WASI SDK** — Clang для компиляции C → WASM
+- **WASI SDK 29+** — Clang для компиляции C → WASM
   - Задайте переменную окружения `WASI_SDK_PATH`, указывающую на корень установленного WASI SDK.
   - Содержит: `bin/clang.exe`, `share/wasi-sysroot`
   - Скачать: [https://github.com/aspect-build/gcc-toolchain/releases](https://github.com/aspect-build/gcc-toolchain/releases)
@@ -92,7 +92,7 @@ AdaptX/
 ```powershell
 # Одиночная компиляция ядра в WASM
 & "$env:WASI_SDK_PATH\bin\clang.exe" `
-    --target=wasm32-wasi -O2 `
+    --target=wasm32-wasip1 -O2 `
     -nostdlib -Wl,--no-entry -Wl,--export-all `
     -o AdaptX/src/AdaptX.Core/adapt_x_core.wasm `
     AdaptX/core/adapt_x_core.c
@@ -107,7 +107,7 @@ AdaptX/
 ```powershell
 # Когда ядро состоит из нескольких файлов:
 & "$env:WASI_SDK_PATH\bin\clang.exe" `
-    --target=wasm32-wasi -O2 `
+    --target=wasm32-wasip1 -O2 `
     -nostdlib -Wl,--no-entry -Wl,--export-all `
     -I AdaptX/core `
     -o AdaptX/src/AdaptX.Core/adapt_x_core.wasm `
@@ -236,12 +236,12 @@ Remove-Item temp.wat
 <Target Name="CompileWasm" BeforeTargets="BeforeBuild"
         Inputs="../../core/*.c;../../core/*.h"
         Outputs="adapt_x_core.wasm">
-  <Exec Command="clang --target=wasm32-wasi ... -o adapt_x_core.wasm core/*.c" />
+  <Exec Command="clang --target=wasm32-wasip1 ... -o adapt_x_core.wasm core/*.c" />
 </Target>
 ```
 
 Ключевые параметры clang:
-- `--target=wasm32-wasi` — целевая платформа WASM
+- `--target=wasm32-wasip1` — целевая платформа WASM
 - `-O2` — оптимизация (важно для размера и скорости)
 - `-nostdlib` — без стандартной библиотеки (ядро не использует stdio/malloc)
 - `-Wl,--no-entry` — нет main() функции
