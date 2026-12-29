@@ -304,7 +304,10 @@ static bool inbox_push(adaptx_node_t* node,
     if (data_len > ADAPTX_MAX_PACKET) return false;
 
     adaptx_delivered_t* slot = &node->inbox[node->inbox_tail];
-    memcpy(slot->from_addr, from_addr, addr_len < ADAPTX_ADDR_SIZE ? addr_len : ADAPTX_ADDR_SIZE);
+    uint8_t stored_addr_len = addr_len < ADAPTX_ADDR_SIZE ? addr_len : ADAPTX_ADDR_SIZE;
+    memset(slot->from_addr, 0, sizeof(slot->from_addr));
+    memcpy(slot->from_addr, from_addr, stored_addr_len);
+    slot->from_addr_len = stored_addr_len;
     memcpy(slot->data, data, data_len);
     slot->data_len = data_len;
 
