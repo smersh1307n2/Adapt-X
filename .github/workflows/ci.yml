@@ -144,6 +144,8 @@ jobs:
         with:
           name: adaptx-esp32-footprint-${{ matrix.target }}
           path: |
+            build-esp32-${{ matrix.target }}/bootloader/bootloader.bin
+            build-esp32-${{ matrix.target }}/partition_table/partition-table.bin
             build-esp32-${{ matrix.target }}/adapt_x_node.bin
             build-esp32-${{ matrix.target }}/adapt_x_node.elf
             build-esp32-${{ matrix.target }}/adapt_x_node.map

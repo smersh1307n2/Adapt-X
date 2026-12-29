@@ -193,7 +193,7 @@ static void event_handler(void* arg, esp_event_base_t event_base,
          * it can send Router Solicitations on networks with IPv6 uplink. */
         if (s_sta_netif != NULL) {
             esp_err_t ip6_err = esp_netif_create_ip6_linklocal(s_sta_netif);
-            if (ip6_err != ESP_OK && ip6_err != ESP_ERR_ESP_NETIF_INVALID_STATE) {
+            if (ip6_err != ESP_OK) {
                 ESP_LOGW(TAG, "IPv6 link-local setup failed: %s", esp_err_to_name(ip6_err));
             }
         }
