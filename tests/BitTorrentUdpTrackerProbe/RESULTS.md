@@ -35,7 +35,7 @@ Repeated with a different unique info-hash on Demonii:
 
 ## What is not proven yet
 
-- The returned endpoints were not contacted over UDP. Inbound UDP reachability through NAT/firewall remains untested.
+- In the initial BEP 15 probe, returned endpoints were not contacted over UDP. The later cross-network tests below separately verify direct UDP reachability for the tested node pair.
 - BEP 15 describes the returned port as a TCP peer port. Reusing it for AdaptX UDP is a deliberate convention, not standard BitTorrent semantics.
 - The tracker sees the source IP but the announced port comes from the request. It does not discover the external NAT-mapped UDP port.
 - Public trackers may change policy, expire peers, rate-limit, or block non-BitTorrent use.
@@ -85,3 +85,32 @@ A three-node integration test used three real AdaptXNode instances with separate
 **Result: PASS.** This validates actual .NET UDP socket send/receive, JOIN/NEIGHBORS referral handling, and routed APP delivery on one host. It is not a substitute for the separate cross-network STUN/tracker/hole-punch test.
 
 The regression suite completed with **73/73 tests passing**, including the 30-entry seed table, duplicate/overflow rejection, one-JOIN-for-30-candidates policy, WASM bootstrap exchange, and the three-node UDP referral test. The local .NET build environment currently prevents a normal MSBuild invocation; C# assemblies and the test assembly were compiled with the installed Roslyn compiler, then executed by VSTest.
+
+## Full WAN bootstrap + bidirectional APP test (2026-12-29)
+
+**Result: PASS.** A Windows developer PC and a GitHub-hosted Ubuntu Actions runner established a direct Adapt-X neighbor relationship over the public Internet and exchanged application payloads in both directions.
+
+| Node | Public UDP endpoint | HoloID |
+|---|---|---|
+| Local Windows node | `188.0.30.251:7710` | `1B1784FB8C086CDD2D386E202C362EEB` |
+| GitHub Actions node | `172.210.151.16:38977` | `AB0B621F6BAFC03FAFCC513F0A58FC44` |
+
+The test used the same STUN-mapped UDP sockets for tracker announce, JOIN/punch traffic, keepalive, and application packets. A fresh test-only tracker swarm (`adaptx-wan-app-probe-v3`) avoided stale endpoints from earlier Actions runs.
+
+Both nodes reached `ONLINE` with `Neighbors=1`; packet receive/transmit counters continued increasing during the observation window. The local node's final observed counters included `PktRx=129`, `PktTx=133`, `Sent=1`, `Recv=1`. The Actions node reported `PktRx=181`, `PktTx=148`, `Sent=1`, `Recv=1`.
+
+| Direction | Application payload | Receiver evidence |
+|---|---|---|
+| Local → Actions | `ADAPTX-WAN-LOCAL-TO-ACTIONS` | Actions log: received 27-byte message from `188.0.30.251:7710`; `Recv=1` |
+| Actions → Local | `ADAPTX-WAN-ACTIONS-TO-LOCAL` | Local log: received 27-byte message from `172.210.151.16:38977`; `Recv=1` |
+
+Both sender logs reported `SendAsync: sent`. Both receivers logged the exact corresponding payload. This verifies more than tracker discovery or UDP PING/PONG: the normal Adapt-X application-message path delivered payloads in both directions.
+
+The controlled probe set `ADAPTX_TRACKER_REFRESH_OVERRIDE_SECONDS=60` because the public tracker returned an interval around 29–33 minutes, too long for a short smoke test. The default remains unchanged: with no override, Adapt-X honors the interval returned by the tracker. The test also used an isolated swarm ID; neither setting is required for ordinary deployments.
+
+- GitHub Actions workflow run: [`52457197802`](https://github.com/smersh1307n2/Adapt-X/actions/runs/52457197802) — completed successfully.
+- WAN diagnostics artifact: `adaptx-wan-bootstrap-52457197802`.
+- CI run for the same source revision: `52457197597` — tests and solution build passed.
+- Source/workflow revision: [`1013f972`](https://github.com/smersh1307n2/Adapt-X/commit/1013f97204c4a266d88e7dbce98db257f5d3d2d9).
+
+This validates the tested Windows ↔ GitHub Actions network pair. It does not establish universal NAT compatibility or reachability from every ISP, country, or ESP32 network; those remain separate test targets.
