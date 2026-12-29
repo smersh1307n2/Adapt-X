@@ -638,6 +638,10 @@ typedef struct {
     void* (*mem_alloc)(uint32_t size, void* ctx);
     void  (*mem_free)(void* ptr, void* ctx);
 
+    /* v11: Platform CSPRNG for X25519 private keys & cookie_secret.
+     * ESP32: esp_fill_random(); Desktop: getrandom()/OS CSPRNG. */
+    int32_t (*random_bytes)(uint8_t* out, uint16_t len, void* ctx);
+
     /* User context passed to every callback. */
     void* ctx;
 } adaptx_platform_t;
@@ -1172,6 +1176,32 @@ void    adaptx_node_get_security_stats(const adaptx_node_t* node,
                                        uint32_t* out_sybil_drops,
                                        uint32_t* out_rl_drops,
                                        uint32_t* out_shortcut_hits);
+
+/* ── v11: Standalone constant-time X25519 (RFC 7748) & wired node APIs ── */
+int32_t adaptx_x25519_scalarmult(uint8_t out[32],
+                                 const uint8_t scalar[32],
+                                 const uint8_t point[32]);
+int32_t adaptx_x25519_public(uint8_t out_pub[32], const uint8_t priv[32]);
+int32_t adaptx_x25519_shared(uint8_t out_shared[32],
+                             const uint8_t priv[32],
+                             const uint8_t peer_pub[32]);
+void    adaptx_x25519_kdf(uint8_t out_key[32], const uint8_t shared[32],
+                          const uint8_t label[12]);
+
+int32_t adaptx_node_x25519_init(adaptx_node_t* node);
+int32_t adaptx_node_x25519_get_pubkey(const adaptx_node_t* node, uint8_t out_pub[32]);
+int32_t adaptx_node_x25519_derive_session(adaptx_node_t* node,
+                                          const uint8_t peer_pub[32],
+                                          uint8_t out_session_key[32]);
+void    adaptx_node_make_cookie(const adaptx_node_t* node, const uint8_t ip4[4],
+                                uint16_t port_be, uint32_t now_ms, uint8_t out_cookie[8]);
+uint8_t adaptx_node_verify_cookie(const adaptx_node_t* node, const uint8_t ip4[4],
+                                  uint16_t port_be, uint32_t now_ms, const uint8_t cookie[8]);
+int32_t adaptx_node_start_lookup(adaptx_node_t* node, adaptx_holo_t target_holo,
+                                 uint8_t max_rounds, uint32_t now_ms);
+uint8_t adaptx_node_lookup_status(const adaptx_node_t* node,
+                                  adaptx_holo_t* out_best_holo,
+                                  uint8_t* out_done);
 
 int32_t adaptx_lookup_best(const adaptx_lookup_t* lkp);
 uint8_t adaptx_lookup_is_done(const adaptx_lookup_t* lkp);

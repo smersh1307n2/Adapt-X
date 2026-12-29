@@ -154,6 +154,12 @@ struct adaptx_node {
     uint64_t                    dedup_hashes[ADAPTX_ROUTE_DEDUP_SLOTS];
     uint8_t                     dedup_head;
     uint32_t                    dedup_drops;
+    /* v11: Standalone constant-time X25519 keypair (65B) & active lookup state */
+    uint8_t                     x25519_priv[32];
+    uint8_t                     x25519_pub[32];
+    uint8_t                     x25519_ready;
+    adaptx_lookup_t             active_lookup;
+    uint8_t                     active_lookup_on;
 
     /* Socket layer — dual mode: static pool OR dynamic via platform allocator.
      * When platform.mem_alloc is set: sock_active/sock_free are linked lists
@@ -727,6 +733,9 @@ adaptx_node_t* adaptx_create(adaptx_id_t node_id, uint8_t device_class) {
     adaptx_nb_init(&node->neighbors, ring_pos);
     node->neighbors.self_holo = node->holo_id;
     node->neighbors.ring_mode = 1;
+    /* v11: non-zero initial cookie_secret (upgraded via platform.random_bytes in set_platform) */
+    node->cookie_secret = truncate_id(node->node_id) ^ 0xA5A55A5Au;
+    if (node->cookie_secret == 0) node->cookie_secret = 0xC0FFEE42u;
 
     /* Socket layer: initialize static pool free list */
     node->sock_active = NULL;
@@ -756,6 +765,18 @@ void adaptx_destroy(adaptx_node_t* node) {
 void adaptx_node_set_platform(adaptx_node_t* node, const adaptx_platform_t* platform) {
     if (!node || !platform) return;
     node->platform = *platform;
+    /* v11: upgrade cookie_secret & initialize X25519 keypair from platform CSPRNG */
+    if (node->platform.random_bytes) {
+        uint8_t r4[4];
+        if (node->platform.random_bytes(r4, 4, node->platform.ctx) == 4) {
+            uint32_t s = ((uint32_t)r4[0] << 24) | ((uint32_t)r4[1] << 16) |
+                         ((uint32_t)r4[2] << 8)  |  (uint32_t)r4[3];
+            node->cookie_secret = s ? s : 0xC0FFEE42u;
+        }
+        if (!node->x25519_ready) {
+            (void)adaptx_node_x25519_init(node);
+        }
+    }
 }
 
 /* ═══════════════════════════════════════════
@@ -2594,11 +2615,20 @@ void adaptx_on_receive(adaptx_node_t* node,
              * If packet has VNET flag, also include VNET member info. */
             adaptx_packet_header_t hdr;
             if (adaptx_wire_read_header(data, len, &hdr) < 0) break;
-            /* v10: Zero-heap per-IPv4 rate-limit cuts UDP amplification attacks on ESP32 */
+            /* v10/v11: Per-IPv4 rate-limit (4/2s); legitimate peer with valid 8B cookie passes */
             if (from_addr && addr_len >= 4 &&
                 !adaptx_rate_limit_check(&node->find_rl, from_addr, now_ms)) {
-                node->rl_drops++;
-                break;
+                uint8_t cookie_ok = 0;
+                if (addr_len >= 6 && len >= ADAPTX_HEADER_SIZE + 16 + 8 &&
+                    !(hdr.flags & ADAPTX_PKT_FLAG_VNET)) {
+                    uint16_t p_be = ((uint16_t)from_addr[4] << 8) | from_addr[5];
+                    cookie_ok = adaptx_node_verify_cookie(node, from_addr, p_be, now_ms,
+                                                          data + ADAPTX_HEADER_SIZE + 16);
+                }
+                if (!cookie_ok) {
+                    node->rl_drops++;
+                    break;
+                }
             }
 
             adaptx_holo_t target_holo;
@@ -2925,6 +2955,45 @@ void adaptx_on_receive(adaptx_node_t* node,
                 }
             }
             adaptx_chord_update_successor(&node->neighbors);
+            /* v11: drive active zero-alloc iterative Kademlia lookup (alpha=3, K=32) */
+            if (node->active_lookup_on) {
+                for (uint8_t li = 0; li < found_count; li++) {
+                    if (found_addr_lens[li] == ADAPTX_ADDR_SIZE) {
+                        uint64_t cid = found[li].node_id_lo ? found[li].node_id_lo : found[li].holo_id.lo;
+                        (void)adaptx_lookup_add_candidate(&node->active_lookup, found[li].holo_id,
+                                                          cid, found_addrs[li], ADAPTX_ADDR_SIZE);
+                    }
+                }
+                /* Mark responder queried by matching hdr.src_id */
+                for (uint8_t qi = 0; qi < node->active_lookup.count; qi++) {
+                    if (node->active_lookup.entries[qi].state == ADAPTX_LOOKUP_INFLIGHT) {
+                        uint64_t ql = node->active_lookup.entries[qi].node_id_lo;
+                        uint32_t qt = (uint32_t)(ql & 0xFFFFFFFFu) ^ (uint32_t)(ql >> 32);
+                        if (qt == (uint32_t)hdr.src_id || (uint32_t)ql == (uint32_t)hdr.src_id) {
+                            adaptx_lookup_mark_queried_id(&node->active_lookup, ql);
+                            break;
+                        }
+                    }
+                }
+                if (!adaptx_lookup_is_done(&node->active_lookup)) {
+                    uint8_t qidx[ADAPTX_LOOKUP_ALPHA];
+                    uint8_t qn = adaptx_lookup_next_queries(&node->active_lookup,
+                                                            ADAPTX_LOOKUP_ALPHA, qidx);
+                    for (uint8_t k = 0; k < qn; k++) {
+                        const adaptx_lookup_entry_t* e = &node->active_lookup.entries[qidx[k]];
+                        if (e->addr_len == ADAPTX_ADDR_SIZE) {
+                            uint8_t qb[48];
+                            int32_t ql = adaptx_wire_write_find_node_req(
+                                qb, sizeof(qb), truncate_id(node->node_id),
+                                node->active_lookup.target_holo);
+                            if (ql > 0) {
+                                qb[1] |= ADAPTX_PKT_FLAG_COMPACT;
+                                (void)outbox_push(node, e->addr, e->addr_len, qb, (uint16_t)ql);
+                            }
+                        }
+                    }
+                }
+            }
             break;
         }
 
@@ -3353,6 +3422,8 @@ void adaptx_tick(adaptx_node_t* node, uint32_t now_ms) {
             int32_t req_len = adaptx_wire_write_find_node_req(buf, sizeof(buf),
                 truncate_id(node->node_id), target_holo);
             if (req_len > 0) {
+                /* v11: request compact 24B/peer FIND_NODE_RSP (309B for 12 peers, -37% Wi-Fi airtime) */
+                buf[1] |= ADAPTX_PKT_FLAG_COMPACT;
                 outbox_push(node, node->nb_addrs[send_idx],
                             node->nb_addr_lens[send_idx],
                             buf, (uint16_t)req_len);
@@ -3638,6 +3709,18 @@ bool adaptx_send(adaptx_node_t* node,
                         ADAPTX_MAX_TTL, 0,
                         dest_holo, route_payload_buf, (uint16_t)route_payload_len);
     if (pkt_len < 0) return false;
+
+    /* v11: Fast-path check in 8-slot Direct Shortcut Cache (1-hop after verified PONG) */
+    {
+        uint8_t sc_addr[ADAPTX_ADDR_SIZE];
+        if (adaptx_shortcut_get(&node->shortcuts, dest_holo, uptime_sec(node, now_ms), sc_addr) >= 0) {
+            if (outbox_push(node, sc_addr, ADAPTX_ADDR_SIZE, buf, (uint16_t)pkt_len)) {
+                pending_add(node, dest_holo, sc_addr, ADAPTX_ADDR_SIZE,
+                            buf, (uint16_t)pkt_len, now_ms);
+                return true;
+            }
+        }
+    }
 
     /* Find next hop */
     /* For adaptx_send (no NodeID), always use HoloID-based ring position */
@@ -4620,6 +4703,7 @@ int32_t adaptx_node_restore_rejoin(adaptx_node_t* node,
 #include "adapt_x_punch.c"
 #include "adapt_x_relay.c"
 #include "adapt_x_crypto.c"
+#include "adapt_x_x25519.c"
 #include "adapt_x_node_bootstrap.c"
 #include "adapt_x_socket.c"
 
@@ -4661,4 +4745,92 @@ void adaptx_node_get_security_stats(const adaptx_node_t* node,
 
 uint32_t adaptx_node_get_dedup_drops(const adaptx_node_t* node) {
     return node ? node->dedup_drops : 0;
+}
+
+/* ── v11: X25519 key management, stateless cookie & active Kademlia lookup APIs ── */
+int32_t adaptx_node_x25519_init(adaptx_node_t* node) {
+    if (!node) return -1;
+    if (!node->platform.random_bytes) return -2; /* require real CSPRNG */
+    if (node->platform.random_bytes(node->x25519_priv, 32, node->platform.ctx) != 32) return -1;
+    if (adaptx_x25519_public(node->x25519_pub, node->x25519_priv) != 0) return -1;
+    node->x25519_ready = 1;
+    return 0;
+}
+
+int32_t adaptx_node_x25519_get_pubkey(const adaptx_node_t* node, uint8_t out_pub[32]) {
+    if (!node || !out_pub || !node->x25519_ready) return -1;
+    memcpy(out_pub, node->x25519_pub, 32);
+    return 0;
+}
+
+int32_t adaptx_node_x25519_derive_session(adaptx_node_t* node,
+                                          const uint8_t peer_pub[32],
+                                          uint8_t out_session_key[32]) {
+    if (!node || !peer_pub || !out_session_key || !node->x25519_ready) return -1;
+    uint8_t shared[32];
+    if (adaptx_x25519_shared(shared, node->x25519_priv, peer_pub) != 0) return -1;
+    static const uint8_t label[12] = { 'A','X','2','5','5','1','9','S','E','S','S','1' };
+    adaptx_x25519_kdf(out_session_key, shared, label);
+    volatile uint8_t* vp = (volatile uint8_t*)shared;
+    for (int i = 0; i < 32; i++) vp[i] = 0;
+    return 0;
+}
+
+void adaptx_node_make_cookie(const adaptx_node_t* node, const uint8_t ip4[4],
+                             uint16_t port_be, uint32_t now_ms, uint8_t out_cookie[8]) {
+    if (!node || !ip4 || !out_cookie) return;
+    adaptx_cookie_make(node->cookie_secret, ip4, port_be, now_ms / 60000u, out_cookie);
+}
+
+uint8_t adaptx_node_verify_cookie(const adaptx_node_t* node, const uint8_t ip4[4],
+                                  uint16_t port_be, uint32_t now_ms, const uint8_t cookie[8]) {
+    if (!node || !ip4 || !cookie) return 0;
+    return adaptx_cookie_verify(node->cookie_secret, ip4, port_be, now_ms / 60000u, cookie);
+}
+
+int32_t adaptx_node_start_lookup(adaptx_node_t* node, adaptx_holo_t target_holo,
+                                 uint8_t max_rounds, uint32_t now_ms) {
+    (void)now_ms;
+    if (!node) return -1;
+    adaptx_lookup_init(&node->active_lookup, target_holo, max_rounds);
+    node->active_lookup_on = 1;
+    for (uint8_t i = 0; i < node->neighbors.count; i++) {
+        if (node->nb_addr_lens[i] == ADAPTX_ADDR_SIZE) {
+            uint64_t nid = node->neighbors.entries[i].node_id_lo
+                         ? node->neighbors.entries[i].node_id_lo
+                         : node->neighbors.entries[i].holo_id.lo;
+            (void)adaptx_lookup_add_candidate(&node->active_lookup,
+                                              node->neighbors.entries[i].holo_id,
+                                              nid, node->nb_addrs[i], ADAPTX_ADDR_SIZE);
+        }
+    }
+    uint8_t qidx[ADAPTX_LOOKUP_ALPHA];
+    uint8_t qn = adaptx_lookup_next_queries(&node->active_lookup, ADAPTX_LOOKUP_ALPHA, qidx);
+    uint8_t sent = 0;
+    for (uint8_t k = 0; k < qn; k++) {
+        const adaptx_lookup_entry_t* e = &node->active_lookup.entries[qidx[k]];
+        uint8_t qb[48];
+        int32_t ql = adaptx_wire_write_find_node_req(qb, sizeof(qb),
+                                                     truncate_id(node->node_id), target_holo);
+        if (ql > 0) {
+            qb[1] |= ADAPTX_PKT_FLAG_COMPACT;
+            if (outbox_push(node, e->addr, e->addr_len, qb, (uint16_t)ql)) sent++;
+        }
+    }
+    return (int32_t)sent;
+}
+
+uint8_t adaptx_node_lookup_status(const adaptx_node_t* node,
+                                  adaptx_holo_t* out_best_holo,
+                                  uint8_t* out_done) {
+    if (!node || !node->active_lookup_on) {
+        if (out_done) *out_done = 1;
+        return 0;
+    }
+    int32_t best = adaptx_lookup_best(&node->active_lookup);
+    if (out_best_holo && best >= 0) {
+        *out_best_holo = node->active_lookup.entries[best].holo_id;
+    }
+    if (out_done) *out_done = adaptx_lookup_is_done(&node->active_lookup);
+    return node->active_lookup.count;
 }
