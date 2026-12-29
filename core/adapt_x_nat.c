@@ -138,3 +138,63 @@ int32_t adaptx_zc_fast_rejoin_check(const adaptx_zc_fast_rejoin_t* fr,
 
     return 0;
 }
+
+/* === v9: Compact binary serialization for ESP32 NVS Fast Rejoin ===
+ * Format: "AXFR"(4) | ver(1) | count(1) | count * [holo_hi(8) holo_lo(8) addr(6) alen(1) rtt(2)]
+ * Max size for 8 peers: 6 + 8 * 25 = 206 bytes. */
+#define ADAPTX_FR_ENTRY_SIZE 25
+
+static void fr_w64(uint8_t* p, uint64_t v) {
+    for (int i = 0; i < 8; i++) p[i] = (uint8_t)(v >> (56 - i * 8));
+}
+static uint64_t fr_r64(const uint8_t* p) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; i++) v = (v << 8) | p[i];
+    return v;
+}
+
+int32_t adaptx_zc_fast_rejoin_save(const adaptx_zc_fast_rejoin_t* fr,
+                                   uint8_t* out_buf, uint16_t max_len) {
+    if (!fr || !out_buf || max_len < 6) return -1;
+    uint8_t count = fr->count;
+    if (count > ADAPTX_ZC_SAVED_NEIGHBORS_MAX) count = ADAPTX_ZC_SAVED_NEIGHBORS_MAX;
+    uint16_t needed = (uint16_t)(6 + count * ADAPTX_FR_ENTRY_SIZE);
+    if (max_len < needed) return -1;
+    out_buf[0] = 'A'; out_buf[1] = 'X'; out_buf[2] = 'F'; out_buf[3] = 'R';
+    out_buf[4] = 1;
+    out_buf[5] = count;
+    uint16_t off = 6;
+    for (uint8_t i = 0; i < count; i++) {
+        fr_w64(out_buf + off, fr->neighbors[i].holo_id.hi);
+        fr_w64(out_buf + off + 8, fr->neighbors[i].holo_id.lo);
+        memcpy(out_buf + off + 16, fr->neighbors[i].addr, ADAPTX_ADDR_SIZE);
+        out_buf[off + 22] = fr->neighbors[i].addr_len;
+        out_buf[off + 23] = (uint8_t)(fr->neighbors[i].rtt_ema >> 8);
+        out_buf[off + 24] = (uint8_t)(fr->neighbors[i].rtt_ema & 0xFF);
+        off += ADAPTX_FR_ENTRY_SIZE;
+    }
+    return (int32_t)off;
+}
+
+int32_t adaptx_zc_fast_rejoin_load(adaptx_zc_fast_rejoin_t* fr,
+                                   const uint8_t* in_buf, uint16_t len) {
+    if (!fr || !in_buf || len < 6) return -1;
+    if (in_buf[0] != 'A' || in_buf[1] != 'X' || in_buf[2] != 'F' || in_buf[3] != 'R') return -1;
+    if (in_buf[4] != 1) return -1;
+    uint8_t count = in_buf[5];
+    if (count > ADAPTX_ZC_SAVED_NEIGHBORS_MAX) count = ADAPTX_ZC_SAVED_NEIGHBORS_MAX;
+    if (len < (uint16_t)(6 + count * ADAPTX_FR_ENTRY_SIZE)) return -1;
+    adaptx_zc_fast_rejoin_init(fr);
+    uint16_t off = 6;
+    for (uint8_t i = 0; i < count; i++) {
+        fr->neighbors[i].holo_id.hi = fr_r64(in_buf + off);
+        fr->neighbors[i].holo_id.lo = fr_r64(in_buf + off + 8);
+        memcpy(fr->neighbors[i].addr, in_buf + off + 16, ADAPTX_ADDR_SIZE);
+        uint8_t al = in_buf[off + 22];
+        fr->neighbors[i].addr_len = (al <= ADAPTX_ADDR_SIZE) ? al : 0;
+        fr->neighbors[i].rtt_ema = ((uint16_t)in_buf[off + 23] << 8) | in_buf[off + 24];
+        off += ADAPTX_FR_ENTRY_SIZE;
+    }
+    fr->count = count;
+    return (int32_t)count;
+}

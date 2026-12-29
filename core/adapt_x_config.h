@@ -27,16 +27,22 @@
  * ========================================================= */
 #if defined(ADAPTX_PLATFORM_ESP32) || defined(ADAPTX_PROFILE_ESP32)
 
-  #define ADAPTX_MAX_PACKET             256
-  #define ADAPTX_MAX_NEIGHBORS           12
+  /* v9 Scale Profile for ESP32:
+   * - MAX_PACKET=512 matches Desktop (zero silent MTU drops across mixed nodes)
+   * - MAX_NEIGHBORS=32 covers full CLZ prefix range for 10M+ devices (O(log N))
+   * - DATA_OUTBOX=8 saves >4 KB RAM vs legacy 32x265B while keeping MTU parity
+   * - MAX_HOT_PEERS=10 caps active NAT/Wi-Fi keepalives; rest stay warm in cache */
+  #define ADAPTX_MAX_PACKET             512
+  #define ADAPTX_MAX_NEIGHBORS           32
+  #define ADAPTX_MAX_HOT_PEERS           10
   #define ADAPTX_CHORD_BITS              128
-  #define ADAPTX_NODE_MAP_SIZE           16
-  #define ADAPTX_WIRE_BUF_SIZE           2048
-  #define ADAPTX_MISC_OFFSET             900
-  #define ADAPTX_OUTBOX_SIZE             32
+  #define ADAPTX_NODE_MAP_SIZE           32
+  #define ADAPTX_WIRE_BUF_SIZE           3072
+  #define ADAPTX_MISC_OFFSET             1800
+  #define ADAPTX_OUTBOX_SIZE             8
   #define ADAPTX_INBOX_SIZE              4
-  #define ADAPTX_CTRL_OUTBOX_SIZE        8
-  #define ADAPTX_DATA_OUTBOX_SIZE        32
+  #define ADAPTX_CTRL_OUTBOX_SIZE        12
+  #define ADAPTX_DATA_OUTBOX_SIZE        8
   #define ADAPTX_MAX_VNETS               1
   #define ADAPTX_MAX_VNET_MEMBERS        8
   #define ADAPTX_VNET_SEEN_SIZE          4
@@ -44,7 +50,7 @@
   #define ADAPTX_VNET_TX_SENTLOG         8
   #define ADAPTX_VNET_RELAY_LIMIT        8
   #define ADAPTX_MAX_SEEDS               30
-  #define ADAPTX_MAX_TTL                 32
+  #define ADAPTX_MAX_TTL                 64
   #define ADAPTX_BLOOM_BITS              128
   #define ADAPTX_HOLOID_JITTER_MS        200
   #define ADAPTX_KEEPALIVE_INTERVAL_MS   30000
@@ -52,7 +58,8 @@
 #elif defined(ADAPTX_PROFILE_MCU_STD)
 
   #define ADAPTX_MAX_PACKET             512
-  #define ADAPTX_MAX_NEIGHBORS           24
+  #define ADAPTX_MAX_NEIGHBORS           32
+  #define ADAPTX_MAX_HOT_PEERS           12
   #define ADAPTX_CHORD_BITS              128
   #define ADAPTX_NODE_MAP_SIZE           32
   #define ADAPTX_WIRE_BUF_SIZE           3072
@@ -76,7 +83,8 @@
 #else /* ADAPTX_PROFILE_DESKTOP (default) */
 
   #define ADAPTX_MAX_PACKET             512
-  #define ADAPTX_MAX_NEIGHBORS           32
+  #define ADAPTX_MAX_NEIGHBORS           64
+  #define ADAPTX_MAX_HOT_PEERS           24
   #define ADAPTX_CHORD_BITS              128
   #define ADAPTX_NODE_MAP_SIZE           64
   #define ADAPTX_WIRE_BUF_SIZE           4096
@@ -105,6 +113,14 @@
 #define ADAPTX_ADDR_SIZE              6
 #define ADAPTX_K_ANCHORS              3
 #define ADAPTX_HEADER_SIZE            20
+#define ADAPTX_NEIGHBOR_WIRE_SIZE_CFG 32
+#define ADAPTX_NEIGHBOR_WIRE_EXT_SIZE 38  /* 32B neighbor + 6B IPv4:port */
+#define ADAPTX_HOLOID_DRIFT_MS        60000
+#define ADAPTX_HOLOID_DRIFT_PCT       15
+#define ADAPTX_REFERRAL_GRACE_SEC     30
+#define ADAPTX_RELAY_ANCHOR_SLOTS     2
+#define ADAPTX_FIND_NODE_MAX_LEGACY   ((ADAPTX_MAX_PACKET - ADAPTX_HEADER_SIZE - 16 - 1) / ADAPTX_NEIGHBOR_WIRE_SIZE_CFG)
+#define ADAPTX_FIND_NODE_MAX_EXT      ((ADAPTX_MAX_PACKET - ADAPTX_HEADER_SIZE - 16 - 1) / ADAPTX_NEIGHBOR_WIRE_EXT_SIZE)
 #define ADAPTX_CRYPTO_KEY_SIZE        32
 #define ADAPTX_CRYPTO_NONCE_SIZE      12
 #define ADAPTX_PUNCH_MAX_PEERS        4

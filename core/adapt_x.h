@@ -34,19 +34,26 @@
 #define ADAPTX_FLAG_IS_GATEWAY   0x04  /* This neighbor is a gateway/server */
 #define ADAPTX_FLAG_BIDIRECTIONAL 0x08 /* Link is confirmed bidirectional */
 #define ADAPTX_FLAG_VNET_MEMBER   0x10 /* Entry is member of requested VNET */
+#define ADAPTX_FLAG_EDGE_ROUTER   0x20 /* Full DHT/routing peer, no forced transit relay (ESP32) */
+#define ADAPTX_FLAG_NO_TRANSIT_RELAY 0x40 /* Do not select as NAT relay for third-party peers */
 
 /* Packet flags (header.flags) */
 #define ADAPTX_PKT_FLAG_VNET      0x80 /* FIND_NODE req/rsp carries vnet_id */
 #define ADAPTX_PKT_FLAG_NODE_ID   0x40 /* ROUTE: dst_node_id(8B LE) follows final_dst_holo(16B) */
 #define ADAPTX_PKT_FLAG_GATHER_WANT 0x20 /* reserved phase 1b: BROADCAST sender requests member subset reply */
+#define ADAPTX_PKT_FLAG_WITH_ADDRS 0x10 /* FIND_NODE_RSP entries carry 6B IPv4:port endpoint (38B/entry) */
 
 /* === Device class capabilities === */
-#define ADAPTX_DC_CAN_RELAY(dc)    ((dc) >= 1)  /* MCU_STD+ can relay */
+/* Only Mobile/Desktop/Server (dc >= 2) advertise transit NAT relay by default.
+ * ESP32/MCU_STD (dc == 1) participates fully in routing/DHT/VNET as an EDGE_ROUTER
+ * without draining battery/bandwidth on third-party transit relay traffic. */
+#define ADAPTX_DC_CAN_RELAY(dc)    ((dc) >= 2)  /* Mobile/Desktop/Server can relay */
 #define ADAPTX_DC_CAN_GATEWAY(dc)  ((dc) >= 4)  /* SERVER can gateway */
 
 /* Device class → neighbor capability flags (phase 1: replicator discovery) */
 static inline uint8_t adaptx_dc_cap_flags(uint8_t dc) {
     uint8_t f = 0;
+    if (dc <= 1)                   f |= ADAPTX_FLAG_EDGE_ROUTER | ADAPTX_FLAG_NO_TRANSIT_RELAY;
     if (ADAPTX_DC_CAN_RELAY(dc))   f |= ADAPTX_FLAG_CAN_RELAY;
     if (ADAPTX_DC_CAN_GATEWAY(dc)) f |= ADAPTX_FLAG_IS_GATEWAY;
     return f;
@@ -305,6 +312,7 @@ typedef struct __attribute__((packed)) {
 typedef struct {
     adaptx_neighbor_t  entries[ADAPTX_MAX_NEIGHBORS];
     uint8_t            count;
+    adaptx_holo_t      self_holo;      /* Owner HoloID for accurate CLZ distance-bucket eviction */
     adaptx_bloom_t     my_bloom;       /* Bloom filter (128-bit on ESP32/MCU, 256-bit on Desktop) */
     uint32_t           ring_position;  /* My position on Chord ring */
     uint8_t            ring_mode;      /* 0 = HoloID ring, 1 = NodeID ring (LAN fallback) */
@@ -1031,6 +1039,68 @@ void adaptx_nb_touch(adaptx_neighbor_table_t* table, uint8_t idx, uint16_t now_s
 ADAPTX_EXPORT("adaptx_nb_update_rtt")
 void adaptx_nb_update_rtt(adaptx_neighbor_table_t* table, uint8_t idx, uint16_t new_rtt);
 
+ADAPTX_EXPORT("adaptx_nb_set_self_holo")
+void adaptx_nb_set_self_holo(adaptx_neighbor_table_t* table, adaptx_holo_t self_holo);
+
+ADAPTX_EXPORT("adaptx_nb_select_closest")
+uint8_t adaptx_nb_select_closest(const adaptx_neighbor_table_t* table,
+                                 adaptx_holo_t target_holo,
+                                 uint8_t* out_indices,
+                                 uint8_t max_count);
+
+/* ── v9b: CLZ prefix-bucket diagnostics & targeted finger probing ── */
+typedef struct {
+    uint8_t  unique_buckets;     /* count of distinct CLZ buckets covered */
+    uint8_t  top20_covered;      /* distinct buckets in 0..19 (covers N <= 1M+) */
+    uint8_t  first_empty_top20;  /* first missing bucket in 0..19, or 255 if full */
+    uint32_t top24_mask;         /* bitmask of covered buckets 0..23 */
+} adaptx_nb_bucket_stats_t;
+
+ADAPTX_EXPORT("adaptx_nb_bucket_stats")
+void adaptx_nb_bucket_stats(const adaptx_neighbor_table_t* table,
+                            adaptx_nb_bucket_stats_t* out);
+
+ADAPTX_EXPORT("adaptx_nb_make_bucket_probe")
+adaptx_holo_t adaptx_nb_make_bucket_probe(adaptx_holo_t self_holo, uint8_t bucket);
+
+/* ── v9b: Zero-allocation iterative Kademlia lookup frontier (alpha=3, K=8) ── */
+#define ADAPTX_LOOKUP_K      16
+#define ADAPTX_LOOKUP_ALPHA  3
+
+typedef enum {
+    ADAPTX_LOOKUP_UNQUERIED = 0,
+    ADAPTX_LOOKUP_INFLIGHT  = 1,
+    ADAPTX_LOOKUP_QUERIED   = 2,
+    ADAPTX_LOOKUP_FAILED    = 3
+} adaptx_lookup_state_t;
+
+typedef struct {
+    adaptx_holo_t holo_id;
+    uint64_t      node_id_lo;
+    uint8_t       addr[ADAPTX_ADDR_SIZE];
+    uint8_t       addr_len;
+    uint8_t       state;
+} adaptx_lookup_entry_t;
+
+typedef struct {
+    adaptx_holo_t         target_holo;
+    uint8_t               count;
+    uint8_t               round;
+    uint8_t               max_rounds;
+    adaptx_lookup_entry_t entries[ADAPTX_LOOKUP_K];
+} adaptx_lookup_t;
+
+void    adaptx_lookup_init(adaptx_lookup_t* lkp, adaptx_holo_t target, uint8_t max_rounds);
+uint8_t adaptx_lookup_add_candidate(adaptx_lookup_t* lkp, adaptx_holo_t holo,
+                                    uint64_t node_id_lo, const uint8_t* addr, uint8_t addr_len);
+uint8_t adaptx_lookup_next_queries(adaptx_lookup_t* lkp, uint8_t alpha, uint8_t* out_indices);
+void    adaptx_lookup_mark_queried(adaptx_lookup_t* lkp, uint8_t idx);
+void    adaptx_lookup_mark_failed(adaptx_lookup_t* lkp, uint8_t idx);
+void    adaptx_lookup_mark_queried_id(adaptx_lookup_t* lkp, uint64_t node_id_lo);
+void    adaptx_lookup_mark_failed_id(adaptx_lookup_t* lkp, uint64_t node_id_lo);
+int32_t adaptx_lookup_best(const adaptx_lookup_t* lkp);
+uint8_t adaptx_lookup_is_done(const adaptx_lookup_t* lkp);
+
 /* Routing */
 ADAPTX_EXPORT("adaptx_find_next_hop")
 int32_t adaptx_find_next_hop(const adaptx_neighbor_table_t* table,
@@ -1079,6 +1149,8 @@ typedef struct {
 #define ADAPTX_MSG_NAT_ACK         0x47
 #define ADAPTX_MSG_RELAY_OFFER     0x48
 #define ADAPTX_MSG_RELAY_PUNCH     0x49
+#define ADAPTX_MSG_PUNCH_INTRODUCE 0x4C  /* A -> C: coordinate UDP hole punch to target B */
+#define ADAPTX_MSG_PUNCH_TRIGGER   0x4D  /* C -> B: start simultaneous UDP punch toward A */
 #define ADAPTX_MSG_LAN_BEACON      0x50  /* LAN zeroconf multicast beacon */
 #define ADAPTX_MSG_SEED_PING       0x51  /* Bootstrap seed keep-alive ping */
 #define ADAPTX_MSG_SEED_PONG       0x52  /* Bootstrap seed keep-alive pong */
@@ -1245,6 +1317,54 @@ int32_t adaptx_wire_read_find_node_rsp_vnet(const uint8_t* buf, uint16_t buf_len
                                              adaptx_neighbor_t* entries,
                                              uint8_t max_count,
                                              uint8_t* out_count);
+
+/* v9 FIND_NODE_RSP with embedded 6B peer IPv4:port endpoints (38B/entry). */
+ADAPTX_EXPORT("adaptx_wire_write_find_node_rsp_addrs")
+int32_t adaptx_wire_write_find_node_rsp_addrs(uint8_t* buf, uint16_t buf_len,
+                                              uint32_t src_id,
+                                              adaptx_holo_t target_holo_id,
+                                              const adaptx_neighbor_t* entries,
+                                              const uint8_t addrs[][ADAPTX_ADDR_SIZE],
+                                              const uint8_t* addr_lens,
+                                              uint8_t count);
+
+ADAPTX_EXPORT("adaptx_wire_read_find_node_rsp_addrs")
+int32_t adaptx_wire_read_find_node_rsp_addrs(const uint8_t* buf, uint16_t buf_len,
+                                             adaptx_holo_t* target_holo_id,
+                                             adaptx_neighbor_t* entries,
+                                             uint8_t addrs[][ADAPTX_ADDR_SIZE],
+                                             uint8_t* addr_lens,
+                                             uint8_t max_count,
+                                             uint8_t* out_count);
+
+/* v9 Coordinated Hole Punch signaling via any shared neighbor. */
+ADAPTX_EXPORT("adaptx_wire_write_punch_introduce")
+int32_t adaptx_wire_write_punch_introduce(uint8_t* buf, uint16_t buf_len,
+                                          uint32_t src_id,
+                                          adaptx_holo_t target_holo,
+                                          adaptx_holo_t requester_holo,
+                                          const uint8_t* requester_srflx,
+                                          uint8_t addr_len);
+
+ADAPTX_EXPORT("adaptx_wire_read_punch_introduce")
+int32_t adaptx_wire_read_punch_introduce(const uint8_t* buf, uint16_t buf_len,
+                                         adaptx_holo_t* target_holo,
+                                         adaptx_holo_t* requester_holo,
+                                         uint8_t* requester_srflx,
+                                         uint8_t* addr_len);
+
+ADAPTX_EXPORT("adaptx_wire_write_punch_trigger")
+int32_t adaptx_wire_write_punch_trigger(uint8_t* buf, uint16_t buf_len,
+                                        uint32_t src_id,
+                                        adaptx_holo_t peer_holo,
+                                        const uint8_t* peer_srflx,
+                                        uint8_t addr_len);
+
+ADAPTX_EXPORT("adaptx_wire_read_punch_trigger")
+int32_t adaptx_wire_read_punch_trigger(const uint8_t* buf, uint16_t buf_len,
+                                       adaptx_holo_t* peer_holo,
+                                       uint8_t* peer_srflx,
+                                       uint8_t* addr_len);
 
 /* RELAY_REQ: "please relay this packet to target via your connections" */
 ADAPTX_EXPORT("adaptx_wire_write_relay_req")
@@ -1647,6 +1767,41 @@ void adaptx_zc_fast_rejoin_on_pong(adaptx_zc_fast_rejoin_t* fr,
 ADAPTX_EXPORT("adaptx_zc_fast_rejoin_check")
 int32_t adaptx_zc_fast_rejoin_check(const adaptx_zc_fast_rejoin_t* fr,
                                      uint32_t now_ms);
+
+/* Serialize/deserialize fast-rejoin peers for NVS persistence (ESP32 reboot < 200ms). */
+ADAPTX_EXPORT("adaptx_zc_fast_rejoin_save")
+int32_t adaptx_zc_fast_rejoin_save(const adaptx_zc_fast_rejoin_t* fr,
+                                   uint8_t* out_buf, uint16_t max_len);
+
+ADAPTX_EXPORT("adaptx_zc_fast_rejoin_load")
+int32_t adaptx_zc_fast_rejoin_load(adaptx_zc_fast_rejoin_t* fr,
+                                   const uint8_t* in_buf, uint16_t len);
+
+/* Diagnostics & v9 helper exports for scale testing and ESP32 NVS. */
+ADAPTX_EXPORT("adaptx_get_node_sizeof")
+int32_t adaptx_get_node_sizeof(void);
+
+ADAPTX_EXPORT("adaptx_punch_introduce")
+int32_t adaptx_punch_introduce(adaptx_node_t* node,
+                               adaptx_holo_t target_holo,
+                               const uint8_t* introducer_addr,
+                               uint8_t introducer_addr_len,
+                               uint32_t now_ms);
+
+ADAPTX_EXPORT("adaptx_node_get_nb_addr")
+int32_t adaptx_node_get_nb_addr(const adaptx_node_t* node,
+                                adaptx_holo_t holo_id,
+                                uint8_t* out_addr,
+                                uint8_t max_len);
+
+ADAPTX_EXPORT("adaptx_node_snapshot_rejoin")
+int32_t adaptx_node_snapshot_rejoin(const adaptx_node_t* node,
+                                    uint8_t* out_buf, uint16_t max_len);
+
+ADAPTX_EXPORT("adaptx_node_restore_rejoin")
+int32_t adaptx_node_restore_rejoin(adaptx_node_t* node,
+                                   const uint8_t* in_buf, uint16_t len,
+                                   uint32_t now_ms);
 
 /* ═══════════════════════════════════════════════════════════
  * Mesh Relay Protocol

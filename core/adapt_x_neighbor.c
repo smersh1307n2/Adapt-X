@@ -9,6 +9,7 @@
  */
 
 #include "adapt_x.h"
+#include <string.h>
 
 /* Static table for WASM testing (single-node context) */
 static adaptx_neighbor_table_t g_test_table;
@@ -33,6 +34,7 @@ void adaptx_nb_init(adaptx_neighbor_table_t* table, uint32_t ring_pos) {
         table->entries[i].node_id_lo = 0;
     }
     table->count = 0;
+    table->self_holo = zero_holo;
     table->my_bloom = zero_bloom;
     table->ring_position = ring_pos;
     table->ring_mode = 0;
@@ -190,10 +192,11 @@ int32_t adaptx_nb_find_worst(const adaptx_neighbor_table_t* table) {
     uint8_t  bucket_count[128];  /* CLZ can be 0..127 for 128-bit */
     for (int b = 0; b < 128; b++) bucket_count[b] = 0;
 
-    /* Use entry[0].holo_id as reference self_holo approximation.
-     * This is safe: we only need relative bucket diversity, not absolute. */
-    adaptx_holo_t ref = (table->count > 0) ? table->entries[0].holo_id
-                                            : ADAPTX_HOLO_ZERO;
+    /* v9 FIX: use owner's true self_holo for CLZ distance-bucket diversity.
+     * Falls back to entry[0] only when self_holo was never initialized. */
+    adaptx_holo_t ref = (!ADAPTX_HOLO_EQ(table->self_holo, ADAPTX_HOLO_ZERO))
+                        ? table->self_holo
+                        : ((table->count > 0) ? table->entries[0].holo_id : ADAPTX_HOLO_ZERO);
 
     for (uint8_t i = 0; i < table->count; i++) {
         adaptx_holo_t dist = ADAPTX_HOLO_XOR(ref, table->entries[i].holo_id);
@@ -220,9 +223,17 @@ int32_t adaptx_nb_find_worst(const adaptx_neighbor_table_t* table) {
         for (uint8_t i = 0; i < table->count; i++) {
             const adaptx_neighbor_t* nb = &table->entries[i];
 
-            /* Never evict ring successor or gateways */
+            /* Never evict ring successor, gateways, or the last relay anchors */
             if (i == (uint8_t)table->ring_successor_idx) continue;
             if (nb->flags & ADAPTX_FLAG_IS_GATEWAY)      continue;
+            if ((nb->flags & ADAPTX_FLAG_CAN_RELAY) && !(nb->flags & ADAPTX_FLAG_NO_TRANSIT_RELAY)) {
+                uint8_t relay_cnt = 0;
+                for (uint8_t r = 0; r < table->count; r++) {
+                    if ((table->entries[r].flags & ADAPTX_FLAG_CAN_RELAY) &&
+                        !(table->entries[r].flags & ADAPTX_FLAG_NO_TRANSIT_RELAY)) relay_cnt++;
+                }
+                if (relay_cnt <= ADAPTX_RELAY_ANCHOR_SLOTS) continue;
+            }
 
             if (pass == 0) {
                 if (nb->last_seen != 0) continue;
@@ -346,4 +357,94 @@ void adaptx_neighbor_update_holo(adaptx_neighbor_table_t* nb,
             return;
         }
     }
+}
+
+/* === v9: set owner HoloID for exact CLZ distance-bucket eviction === */
+void adaptx_nb_set_self_holo(adaptx_neighbor_table_t* table, adaptx_holo_t self_holo) {
+    if (!table) return;
+    table->self_holo = self_holo;
+}
+
+/* === v9: select up to max_count neighbors sorted by 128-bit XOR proximity to target === */
+static int nb_xor_lt(adaptx_holo_t a, adaptx_holo_t b, adaptx_holo_t target) {
+    uint64_t ah = a.hi ^ target.hi, al = a.lo ^ target.lo;
+    uint64_t bh = b.hi ^ target.hi, bl = b.lo ^ target.lo;
+    if (ah != bh) return ah < bh;
+    return al < bl;
+}
+
+uint8_t adaptx_nb_select_closest(const adaptx_neighbor_table_t* table,
+                                 adaptx_holo_t target_holo,
+                                 uint8_t* out_indices,
+                                 uint8_t max_count) {
+    if (!table || !out_indices || max_count == 0 || table->count == 0) return 0;
+    uint8_t n = table->count;
+    uint8_t out_n = 0;
+    for (uint8_t i = 0; i < n; i++) {
+        uint8_t pos = out_n;
+        if (pos < max_count) {
+            out_n++;
+        } else if (!nb_xor_lt(table->entries[i].holo_id,
+                              table->entries[out_indices[max_count - 1]].holo_id,
+                              target_holo)) {
+            continue;
+        } else {
+            pos = max_count - 1;
+        }
+        while (pos > 0 && nb_xor_lt(table->entries[i].holo_id,
+                                    table->entries[out_indices[pos - 1]].holo_id,
+                                    target_holo)) {
+            out_indices[pos] = out_indices[pos - 1];
+            pos--;
+        }
+        out_indices[pos] = i;
+    }
+    return out_n;
+}
+
+/* === v9b: CLZ prefix-bucket coverage diagnostics === */
+void adaptx_nb_bucket_stats(const adaptx_neighbor_table_t* table,
+                            adaptx_nb_bucket_stats_t* out) {
+    if (!out) return;
+    out->unique_buckets = 0;
+    out->top20_covered = 0;
+    out->first_empty_top20 = 0;
+    out->top24_mask = 0;
+    if (!table || table->count == 0) return;
+
+    adaptx_holo_t ref = (!ADAPTX_HOLO_EQ(table->self_holo, ADAPTX_HOLO_ZERO))
+                        ? table->self_holo
+                        : table->entries[0].holo_id;
+    uint8_t seen[128];
+    memset(seen, 0, sizeof(seen));
+    for (uint8_t i = 0; i < table->count; i++) {
+        adaptx_holo_t d = ADAPTX_HOLO_XOR(ref, table->entries[i].holo_id);
+        int b = (d.hi != 0) ? __builtin_clzll(d.hi)
+              : (d.lo != 0) ? (64 + __builtin_clzll(d.lo))
+              : 127;
+        if (!seen[b]) {
+            seen[b] = 1;
+            out->unique_buckets++;
+            if (b < 20) out->top20_covered++;
+            if (b < 24) out->top24_mask |= (1u << b);
+        }
+    }
+    out->first_empty_top20 = 255;
+    for (uint8_t b = 0; b < 20; b++) {
+        if (!(out->top24_mask & (1u << b))) {
+            out->first_empty_top20 = b;
+            break;
+        }
+    }
+}
+
+/* === v9b: deterministic target HoloID to populate CLZ distance bucket b === */
+adaptx_holo_t adaptx_nb_make_bucket_probe(adaptx_holo_t self_holo, uint8_t bucket) {
+    adaptx_holo_t target = self_holo;
+    if (bucket < 64) {
+        target.hi ^= (1ULL << (63 - bucket));
+    } else if (bucket < 128) {
+        target.lo ^= (1ULL << (127 - bucket));
+    }
+    return target;
 }

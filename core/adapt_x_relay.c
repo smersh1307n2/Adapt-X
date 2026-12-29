@@ -166,6 +166,7 @@ static int32_t find_best_mesh_relay(const adaptx_node_t* node) {
     for (uint8_t i = 0; i < node->neighbors.count; i++) {
         const adaptx_neighbor_t* nb = &node->neighbors.entries[i];
         if (!(nb->flags & ADAPTX_FLAG_CAN_RELAY)) continue;
+        if (nb->flags & ADAPTX_FLAG_NO_TRANSIT_RELAY) continue;
         if (nb->load > ADAPTX_MESH_RELAY_LOAD_LIMIT) continue;
         if (node->nb_addr_lens[i] == 0) continue;
 

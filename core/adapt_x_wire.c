@@ -1135,3 +1135,149 @@ uint8_t* adaptx_wire_get_buf(void) {
 int32_t adaptx_wire_get_buf_size(void) {
     return (int32_t)sizeof(g_wire_buf);
 }
+
+/* ═══════════════════════════════════════════
+ * v9: FIND_NODE_RSP with embedded 6B peer endpoints (38B/entry)
+ * Header flag ADAPTX_PKT_FLAG_WITH_ADDRS signals extended entries.
+ * ═══════════════════════════════════════════ */
+int32_t adaptx_wire_write_find_node_rsp_addrs(uint8_t* buf, uint16_t buf_len,
+                                              uint32_t src_id,
+                                              adaptx_holo_t target_holo_id,
+                                              const adaptx_neighbor_t* entries,
+                                              const uint8_t addrs[][ADAPTX_ADDR_SIZE],
+                                              const uint8_t* addr_lens,
+                                              uint8_t count) {
+    int32_t off = adaptx_wire_write_header(buf, buf_len,
+                    ADAPTX_MSG_FIND_NODE_RSP, ADAPTX_PKT_FLAG_WITH_ADDRS,
+                    ADAPTX_MAX_TTL, 0, src_id, 0);
+    if (off < 0) return -1;
+
+    uint16_t max_fit = 0;
+    if (buf_len > (uint16_t)(off + 17)) {
+        max_fit = (uint16_t)((buf_len - (off + 17)) / ADAPTX_NEIGHBOR_WIRE_EXT_SIZE);
+    }
+    if (count > max_fit) count = (uint8_t)max_fit;
+
+    write_u128(buf + off, target_holo_id); off += 16;
+    buf[off++] = count;
+
+    for (uint8_t i = 0; i < count; i++) {
+        write_u128(buf + off,     entries[i].holo_id);
+        write_u16(buf + off + 16, entries[i].rtt_ema);
+        write_u16(buf + off + 18, entries[i].last_seen);
+        buf[off + 20] = entries[i].load;
+        buf[off + 21] = (uint8_t)entries[i].curvature;
+        buf[off + 22] = entries[i].flags;
+        buf[off + 23] = entries[i].subnet_id;
+        write_u64(buf + off + 24, entries[i].node_id_lo);
+        if (addrs && addr_lens && addr_lens[i] == ADAPTX_ADDR_SIZE) {
+            memcpy(buf + off + 32, addrs[i], ADAPTX_ADDR_SIZE);
+        } else {
+            memset(buf + off + 32, 0, ADAPTX_ADDR_SIZE);
+        }
+        off += ADAPTX_NEIGHBOR_WIRE_EXT_SIZE;
+    }
+    return off;
+}
+
+int32_t adaptx_wire_read_find_node_rsp_addrs(const uint8_t* buf, uint16_t buf_len,
+                                             adaptx_holo_t* target_holo_id,
+                                             adaptx_neighbor_t* entries,
+                                             uint8_t addrs[][ADAPTX_ADDR_SIZE],
+                                             uint8_t* addr_lens,
+                                             uint8_t max_count,
+                                             uint8_t* out_count) {
+    if (buf_len < ADAPTX_HEADER_SIZE + 16 + 1) return -1;
+    int off = ADAPTX_HEADER_SIZE;
+    *target_holo_id = read_u128(buf + off); off += 16;
+    uint8_t count = buf[off++];
+    if (count > max_count) count = max_count;
+    if (buf_len < (uint16_t)(off + (uint16_t)count * ADAPTX_NEIGHBOR_WIRE_EXT_SIZE)) return -1;
+
+    for (uint8_t i = 0; i < count; i++) {
+        entries[i].holo_id    = read_u128(buf + off);
+        entries[i].rtt_ema    = read_u16(buf + off + 16);
+        entries[i].last_seen  = read_u16(buf + off + 18);
+        entries[i].load       = buf[off + 20];
+        entries[i].curvature  = (int8_t)buf[off + 21];
+        entries[i].flags      = buf[off + 22];
+        entries[i].subnet_id  = buf[off + 23];
+        entries[i].node_id_lo = read_u64(buf + off + 24);
+        if (addrs && addr_lens) {
+            memcpy(addrs[i], buf + off + 32, ADAPTX_ADDR_SIZE);
+            uint8_t nonzero = 0;
+            for (uint8_t b = 0; b < ADAPTX_ADDR_SIZE; b++) nonzero |= addrs[i][b];
+            addr_lens[i] = nonzero ? ADAPTX_ADDR_SIZE : 0;
+        }
+        off += ADAPTX_NEIGHBOR_WIRE_EXT_SIZE;
+    }
+    *out_count = count;
+    return off;
+}
+
+/* ═══════════════════════════════════════════
+ * v9: Coordinated Hole Punch Signaling
+ * PUNCH_INTRODUCE (0x4C): header(20) + target_holo(16) + req_holo(16) + alen(1) + addr(6) = 59B
+ * PUNCH_TRIGGER   (0x4D): header(20) + peer_holo(16)   + alen(1) + addr(6)                 = 43B
+ * ═══════════════════════════════════════════ */
+int32_t adaptx_wire_write_punch_introduce(uint8_t* buf, uint16_t buf_len,
+                                          uint32_t src_id,
+                                          adaptx_holo_t target_holo,
+                                          adaptx_holo_t requester_holo,
+                                          const uint8_t* requester_srflx,
+                                          uint8_t addr_len) {
+    if (addr_len > ADAPTX_ADDR_SIZE) addr_len = ADAPTX_ADDR_SIZE;
+    int32_t off = adaptx_wire_write_header(buf, buf_len,
+                    ADAPTX_MSG_PUNCH_INTRODUCE, 0, ADAPTX_MAX_TTL, 0, src_id, 0);
+    if (off < 0 || buf_len < (uint16_t)(off + 33 + addr_len)) return -1;
+    write_u128(buf + off, target_holo);    off += 16;
+    write_u128(buf + off, requester_holo); off += 16;
+    buf[off++] = addr_len;
+    if (addr_len > 0 && requester_srflx) memcpy(buf + off, requester_srflx, addr_len);
+    return off + addr_len;
+}
+
+int32_t adaptx_wire_read_punch_introduce(const uint8_t* buf, uint16_t buf_len,
+                                         adaptx_holo_t* target_holo,
+                                         adaptx_holo_t* requester_holo,
+                                         uint8_t* requester_srflx,
+                                         uint8_t* addr_len) {
+    if (buf_len < ADAPTX_HEADER_SIZE + 33) return -1;
+    int off = ADAPTX_HEADER_SIZE;
+    *target_holo    = read_u128(buf + off); off += 16;
+    *requester_holo = read_u128(buf + off); off += 16;
+    uint8_t al = buf[off++];
+    if (al > ADAPTX_ADDR_SIZE || buf_len < (uint16_t)(off + al)) return -1;
+    if (al > 0 && requester_srflx) memcpy(requester_srflx, buf + off, al);
+    *addr_len = al;
+    return off + al;
+}
+
+int32_t adaptx_wire_write_punch_trigger(uint8_t* buf, uint16_t buf_len,
+                                        uint32_t src_id,
+                                        adaptx_holo_t peer_holo,
+                                        const uint8_t* peer_srflx,
+                                        uint8_t addr_len) {
+    if (addr_len > ADAPTX_ADDR_SIZE) addr_len = ADAPTX_ADDR_SIZE;
+    int32_t off = adaptx_wire_write_header(buf, buf_len,
+                    ADAPTX_MSG_PUNCH_TRIGGER, 0, ADAPTX_MAX_TTL, 0, src_id, 0);
+    if (off < 0 || buf_len < (uint16_t)(off + 17 + addr_len)) return -1;
+    write_u128(buf + off, peer_holo); off += 16;
+    buf[off++] = addr_len;
+    if (addr_len > 0 && peer_srflx) memcpy(buf + off, peer_srflx, addr_len);
+    return off + addr_len;
+}
+
+int32_t adaptx_wire_read_punch_trigger(const uint8_t* buf, uint16_t buf_len,
+                                       adaptx_holo_t* peer_holo,
+                                       uint8_t* peer_srflx,
+                                       uint8_t* addr_len) {
+    if (buf_len < ADAPTX_HEADER_SIZE + 17) return -1;
+    int off = ADAPTX_HEADER_SIZE;
+    *peer_holo = read_u128(buf + off); off += 16;
+    uint8_t al = buf[off++];
+    if (al > ADAPTX_ADDR_SIZE || buf_len < (uint16_t)(off + al)) return -1;
+    if (al > 0 && peer_srflx) memcpy(peer_srflx, buf + off, al);
+    *addr_len = al;
+    return off + al;
+}

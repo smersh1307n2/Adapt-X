@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/select.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <errno.h>
@@ -40,8 +41,40 @@
 #include "esp_netif.h"
 #include "esp_mac.h"
 #include "nvs_flash.h"
+#include "nvs.h"
 
 #include "adapt_x.h"
+
+/* v9 NVS Fast Rejoin persistence (saves top 8 relay/gateway peers across reboot) */
+#define ADAPTX_NVS_NS       "adaptx"
+#define ADAPTX_NVS_KEY_FR   "rejoin_v1"
+#define ADAPTX_NVS_SAVE_MS  60000
+
+static void nvs_load_rejoin(adaptx_node_t* node, uint32_t now_ms) {
+    nvs_handle_t h;
+    if (nvs_open(ADAPTX_NVS_NS, NVS_READONLY, &h) != ESP_OK) return;
+    uint8_t blob[256];
+    size_t len = sizeof(blob);
+    if (nvs_get_blob(h, ADAPTX_NVS_KEY_FR, blob, &len) == ESP_OK && len > 6) {
+        int32_t n = adaptx_node_restore_rejoin(node, blob, (uint16_t)len, now_ms);
+        if (n > 0) {
+            ESP_LOGI("ADAPTX", "Fast Rejoin: loaded %ld saved peers from NVS", (long)n);
+        }
+    }
+    nvs_close(h);
+}
+
+static void nvs_save_rejoin(const adaptx_node_t* node) {
+    uint8_t blob[256];
+    int32_t len = adaptx_node_snapshot_rejoin(node, blob, sizeof(blob));
+    if (len <= 6) return;
+    nvs_handle_t h;
+    if (nvs_open(ADAPTX_NVS_NS, NVS_READWRITE, &h) != ESP_OK) return;
+    if (nvs_set_blob(h, ADAPTX_NVS_KEY_FR, blob, (size_t)len) == ESP_OK) {
+        (void)nvs_commit(h);
+    }
+    nvs_close(h);
+}
 #include "adaptx_tracker.h"
 #include "freertos/queue.h"
 
@@ -371,6 +404,10 @@ static void adaptx_task(void* pvParameters) {
 
     ESP_LOGI(TAG, "UDP socket bound to port %d", CONFIG_ADAPTX_UDP_PORT);
 
+    /* v9: Attempt NVS Fast Rejoin before STUN/HTTPS tracker bootstrap */
+    uint32_t last_nvs_save_ms = (uint32_t)(esp_timer_get_time() / 1000);
+    nvs_load_rejoin(node, last_nvs_save_ms);
+
     /* STUN is sent and received on this exact AdaptX UDP socket. The mapped
      * endpoint below is the only endpoint ever published to the tracker. */
     struct sockaddr_in stun_addr = {0};
@@ -584,8 +621,36 @@ static void adaptx_task(void* pvParameters) {
                      (unsigned long)(stats.routes_success + stats.routes_failed));
         }
 
-        /* Sleep 10ms — ~100 ticks/sec */
-        vTaskDelay(pdMS_TO_TICKS(10));
+        /* v9: Periodically persist top direct/relay peers for <200ms Fast Rejoin */
+        if (now_ms - last_nvs_save_ms >= ADAPTX_NVS_SAVE_MS) {
+            adaptx_get_stats(node, &stats);
+            if (stats.neighbor_count >= 2) {
+                last_nvs_save_ms = now_ms;
+                nvs_save_rejoin(node);
+            }
+            /* v9b: skip ~45KB TLS tracker announces when already well-connected */
+            if (tracker_started) {
+                adaptx_tracker_set_paused(stats.neighbor_count >= 4);
+            }
+        }
+
+        /* v9: Event-driven select() instead of 10ms busy loop — enables Wi-Fi Modem Sleep */
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(sock, &rfds);
+        int max_fd = sock;
+#if CONFIG_ADAPTX_LAN_DISCOVERY
+        if (lan_sock >= 0) {
+            FD_SET(lan_sock, &rfds);
+            if (lan_sock > max_fd) max_fd = lan_sock;
+        }
+#endif
+        adaptx_get_stats(node, &stats);
+        struct timeval tv = {
+            .tv_sec = 0,
+            .tv_usec = (stats.state == ADAPTX_STATE_ONLINE && stats.neighbor_count >= 2) ? 150000 : 25000
+        };
+        (void)select(max_fd + 1, &rfds, NULL, NULL, &tv);
     }
 }
 
@@ -611,6 +676,9 @@ void app_main(void) {
         ESP_LOGE(TAG, "WiFi failed — halting");
         return;
     }
+
+    /* v9: Allow Wi-Fi Modem Sleep between select() wakeups to cut ESP32 idle power */
+    (void)esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
 
     /* Start ADAPT-X task (8KB stack) */
     BaseType_t task_result = xTaskCreate(adaptx_task, "adaptx", 8192, NULL, 5, NULL);
