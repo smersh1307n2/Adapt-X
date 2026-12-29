@@ -777,6 +777,7 @@ public class NodeOrchestratorTests : IDisposable
 
         // Poll outgoing — should have a PONG response
         int outPtr = buf + 210;
+        int addrSize = _core.GetAddrSize();
         int hasPacket = _core.NodePollOutgoing(nodePtr, outPtr);
         Assert.Equal(1, hasPacket);
 
