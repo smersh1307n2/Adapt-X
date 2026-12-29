@@ -11,11 +11,12 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 
-/* Queue item is the AdaptX packed IPv4 endpoint: IP[4] + port_BE[2]. */
+/* Queue item: [address length][packed endpoint], 7 bytes IPv4 or 19 bytes IPv6. */
 bool adaptx_tracker_start(uint64_t node_id, QueueHandle_t peer_queue,
-                          const uint8_t stun_endpoint[6]);
-void adaptx_tracker_update_endpoint(const uint8_t stun_endpoint[6]);
-/* v9b: pause HTTPS/TLS tracker announces while mesh routing table is healthy. */
+                          const uint8_t *endpoint4, uint8_t endpoint4_len,
+                          const uint8_t *endpoint6, uint8_t endpoint6_len);
+void adaptx_tracker_update_endpoints(const uint8_t *endpoint4, uint8_t endpoint4_len,
+                                     const uint8_t *endpoint6, uint8_t endpoint6_len);
 void adaptx_tracker_set_paused(bool paused);
 
 #endif
