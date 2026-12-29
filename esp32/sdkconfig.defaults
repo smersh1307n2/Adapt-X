@@ -11,6 +11,10 @@ CONFIG_ADAPTX_LAN_BEACON_INTERVAL_MS=2000
 CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y
 CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_CMN=y
 
+# The firmware uses Wi-Fi station mode on physical ESP32 boards; keep the driver
+# enabled in clean CI builds as well as local builds.
+CONFIG_ESP_WIFI_ENABLED=y
+
 # Enable SLAAC so Wi-Fi STA can obtain a globally routable IPv6 address.
 CONFIG_LWIP_IPV6=y
 CONFIG_LWIP_IPV6_AUTOCONFIG=y
