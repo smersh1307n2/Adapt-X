@@ -1839,19 +1839,35 @@ public sealed class AdaptXNode : IAsyncDisposable
 
     private static byte[] EndPointToAddr(IPEndPoint ep)
     {
-        byte[] addr = new byte[6];
-        byte[] ip = ep.Address.MapToIPv4().GetAddressBytes();
-        Buffer.BlockCopy(ip, 0, addr, 0, 4);
-        addr[4] = (byte)(ep.Port >> 8);
-        addr[5] = (byte)(ep.Port & 0xFF);
+        IPAddress address = ep.Address;
+        if (address.IsIPv4MappedToIPv6)
+            address = address.MapToIPv4();
+
+        byte[] ip = address.GetAddressBytes();
+        byte[] addr = new byte[ip.Length + 2];
+        Buffer.BlockCopy(ip, 0, addr, 0, ip.Length);
+        addr[^2] = (byte)(ep.Port >> 8);
+        addr[^1] = (byte)(ep.Port & 0xFF);
         return addr;
     }
 
     private static IPEndPoint AddrToEndPoint(byte[] addr)
     {
-        var ip = new IPAddress(new byte[] { addr[0], addr[1], addr[2], addr[3] });
-        int port = (addr[4] << 8) | addr[5];
-        return new IPEndPoint(ip, port);
+        if (addr.Length == 6)
+        {
+            var ip4 = new IPAddress(addr.AsSpan(0, 4));
+            int port4 = (addr[4] << 8) | addr[5];
+            return new IPEndPoint(ip4, port4);
+        }
+
+        if (addr.Length == 18)
+        {
+            var ip6 = new IPAddress(addr.AsSpan(0, 16));
+            int port6 = (addr[16] << 8) | addr[17];
+            return new IPEndPoint(ip6, port6);
+        }
+
+        throw new ArgumentException($"Unsupported packed endpoint length: {addr.Length}.", nameof(addr));
     }
 }
 
