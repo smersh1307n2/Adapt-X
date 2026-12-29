@@ -733,7 +733,7 @@ public class NodeOrchestratorTests : IDisposable
         _core.NodeTick(nodePtr, 1000);
 
         // Poll outgoing — should have the JOIN packet
-        // adaptx_outgoing_t is: addr[6] + data[256] + data_len(2) + addr_len(1) = 265 bytes
+        // adaptx_outgoing_t is: addr[ADAPTX_ADDR_SIZE] + data[MAX_PACKET] + data_len(2) + addr_len(1).
         int outPtr = buf + 220;  // use area after addr
         // Ensure enough space — outgoing struct is ~265 bytes
         // Try polling
