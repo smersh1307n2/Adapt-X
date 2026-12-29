@@ -28,9 +28,9 @@
 #if defined(ADAPTX_PLATFORM_ESP32) || defined(ADAPTX_PROFILE_ESP32)
 
   /* v9 Scale Profile for ESP32:
-   * - MAX_PACKET=512 matches Desktop (zero silent MTU drops across mixed nodes)
-   * - MAX_NEIGHBORS=32 covers full CLZ prefix range for 10M+ devices (O(log N))
-   * - DATA_OUTBOX=8 saves >4 KB RAM vs legacy 32x265B while keeping MTU parity
+   * - MAX_PACKET=512 matches Desktop and avoids silent MTU drops across mixed nodes
+   * - MAX_NEIGHBORS=48 provides headroom for the full CLZ prefix range
+   * - DATA_OUTBOX=6 and CTRL_OUTBOX=12 keep payload and control queues bounded
    * - MAX_HOT_PEERS=10 caps active NAT/Wi-Fi keepalives; rest stay warm in cache */
   #define ADAPTX_MAX_PACKET             512
   #define ADAPTX_MAX_NEIGHBORS           48
