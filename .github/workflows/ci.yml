@@ -26,10 +26,15 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install WASM compiler
+      - name: Install WASI SDK
         run: |
-          sudo apt-get update
-          sudo apt-get install -y clang lld
+          SDK_VERSION=35.0
+          SDK_ARCHIVE="wasi-sdk-${SDK_VERSION}-x86_64-linux.tar.gz"
+          curl -fL --retry 3 "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-35/${SDK_ARCHIVE}" -o "/tmp/${SDK_ARCHIVE}"
+          echo "92848e3c1e3ba924d88489232ab916af7e7ff143ae9dd5f0e437ee0ba4e88d72  /tmp/${SDK_ARCHIVE}" | sha256sum --check
+          sudo tar -xzf "/tmp/${SDK_ARCHIVE}" -C /opt
+          sudo ln -sfn "/opt/wasi-sdk-${SDK_VERSION}-x86_64-linux" /opt/wasi-sdk
+          echo "WASI_SDK_PATH=/opt/wasi-sdk" >> "$GITHUB_ENV"
 
       - name: Setup .NET 9
         uses: actions/setup-dotnet@v4
@@ -39,8 +44,8 @@ jobs:
       - name: Show toolchain
         run: |
           dotnet --info
-          clang --version
-          wasm-ld --version
+          "$WASI_SDK_PATH/bin/clang" --version
+          "$WASI_SDK_PATH/bin/wasm-ld" --version
 
       - name: Restore tests
         run: dotnet restore tests/AdaptX.Tests/AdaptX.Tests.csproj
@@ -67,10 +72,15 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install WASM compiler
+      - name: Install WASI SDK
         run: |
-          sudo apt-get update
-          sudo apt-get install -y clang lld
+          SDK_VERSION=35.0
+          SDK_ARCHIVE="wasi-sdk-${SDK_VERSION}-x86_64-linux.tar.gz"
+          curl -fL --retry 3 "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-35/${SDK_ARCHIVE}" -o "/tmp/${SDK_ARCHIVE}"
+          echo "92848e3c1e3ba924d88489232ab916af7e7ff143ae9dd5f0e437ee0ba4e88d72  /tmp/${SDK_ARCHIVE}" | sha256sum --check
+          sudo tar -xzf "/tmp/${SDK_ARCHIVE}" -C /opt
+          sudo ln -sfn "/opt/wasi-sdk-${SDK_VERSION}-x86_64-linux" /opt/wasi-sdk
+          echo "WASI_SDK_PATH=/opt/wasi-sdk" >> "$GITHUB_ENV"
 
       - name: Setup .NET 9
         uses: actions/setup-dotnet@v4

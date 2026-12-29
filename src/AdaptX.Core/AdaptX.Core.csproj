@@ -10,7 +10,8 @@ SPDX-FileCopyrightText: Copyright (c) 2026 Smersh
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <!-- Set WASI_SDK_PATH to the WASI SDK root, or make its clang available on PATH. -->
-    <WasiClang Condition="'$(WASI_SDK_PATH)' != ''">$(WASI_SDK_PATH)/bin/clang.exe</WasiClang>
+    <WasiClang Condition="'$(WASI_SDK_PATH)' != '' and '$(OS)' == 'Windows_NT'">$(WASI_SDK_PATH)/bin/clang.exe</WasiClang>
+    <WasiClang Condition="'$(WASI_SDK_PATH)' != '' and '$(OS)' != 'Windows_NT'">$(WASI_SDK_PATH)/bin/clang</WasiClang>
     <WasiClang Condition="'$(WasiClang)' == ''">clang</WasiClang>
     <CoreSourceDir>$(MSBuildProjectDirectory)/../../core</CoreSourceDir>
     <WasmOutputPath>$(MSBuildProjectDirectory)/adapt_x_core.wasm</WasmOutputPath>
