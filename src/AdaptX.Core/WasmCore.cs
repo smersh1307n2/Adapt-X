@@ -450,10 +450,11 @@ public sealed class WasmCore : IDisposable
     public int NodePollOutgoing(int nodePtr, int outPtr)
         => (int)Fn("adaptx_poll_outgoing").Invoke(nodePtr, outPtr)!;
 
-    // adaptx_delivered_t layout: from_addr[6] + data[ADAPTX_MAX_PACKET] + data_len(2)
-    public const int DeliveredSize = 520;                 // 6 + 512 + 2
-    public const int DeliveredDataOffset = 6;
-    public const int DeliveredDataLenOffset = 518;        // 6 + 512
+    // adaptx_delivered_t layout is profile-dependent and uses the fixed address field.
+    public const int AddressSizeV4 = 6;
+    public int DeliveredSize => GetAddrSize() + GetMaxPacket() + 2;
+    public int DeliveredDataOffset => GetAddrSize();
+    public int DeliveredDataLenOffset => GetAddrSize() + GetMaxPacket();
 
     public int NodePollDelivered(int nodePtr, int outPtr)
         => (int)Fn("adaptx_poll_delivered").Invoke(nodePtr, outPtr)!;
