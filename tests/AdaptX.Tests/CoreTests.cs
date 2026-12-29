@@ -539,6 +539,47 @@ public class WireFormatTests : IDisposable
     }
 
     [Fact]
+    public void Neighbors_ReadsEveryDistinctWireEntry()
+    {
+        int buf = _core.WireGetBuf();
+        int bufSize = _core.WireGetBufSize();
+        const int entrySize = 32;
+        const int count = 3;
+        int inputPtr = buf + 512;
+        int outputPtr = buf + 1024;
+        int countPtr = buf + 1536;
+
+        byte[] input = new byte[entrySize * count];
+        for (int i = 0; i < count; i++)
+        {
+            int p = i * entrySize;
+            Buffer.BlockCopy(BitConverter.GetBytes(0x0102030405060708UL + (ulong)i), 0, input, p, 8);
+            Buffer.BlockCopy(BitConverter.GetBytes(0x1112131415161718UL + (ulong)i), 0, input, p + 8, 8);
+            Buffer.BlockCopy(BitConverter.GetBytes((ushort)(100 + i * 13)), 0, input, p + 16, 2);
+            Buffer.BlockCopy(BitConverter.GetBytes((ushort)(200 + i * 17)), 0, input, p + 18, 2);
+            input[p + 20] = (byte)(20 + i);
+            input[p + 21] = unchecked((byte)(-2 + i));
+            input[p + 22] = (byte)(0x30 + i);
+            input[p + 23] = (byte)(40 + i);
+            Buffer.BlockCopy(BitConverter.GetBytes(0xABCDEF0011223344UL + (ulong)i), 0, input, p + 24, 8);
+        }
+
+        _core.WriteBytes(inputPtr, input);
+        int written = _core.WireWriteNeighbors(buf, bufSize, 0x7788, inputPtr, count);
+        Assert.True(written > 0);
+        int read = _core.WireReadNeighbors(buf, written, outputPtr, count, countPtr);
+        Assert.Equal(written, read);
+        Assert.Equal((byte)count, _core.ReadBytes(countPtr, 1)[0]);
+
+        for (int i = 0; i < count; i++)
+        {
+            byte[] actual = _core.ReadBytes(outputPtr + i * entrySize, entrySize);
+            byte[] expected = input.Skip(i * entrySize).Take(entrySize).ToArray();
+            Assert.Equal(expected, actual);
+        }
+    }
+
+    [Fact]
     public void RelayReq_WriteRead_Roundtrip()
     {
         int buf = _core.WireGetBuf();

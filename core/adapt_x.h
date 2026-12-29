@@ -42,7 +42,7 @@
 #define ADAPTX_PKT_FLAG_NODE_ID   0x40 /* ROUTE: dst_node_id(8B LE) follows final_dst_holo(16B) */
 #define ADAPTX_PKT_FLAG_GATHER_WANT 0x20 /* reserved phase 1b: BROADCAST sender requests member subset reply */
 #define ADAPTX_PKT_FLAG_COMPACT_V6 0x08 /* v12: dual-stack compact FIND_NODE_RSP (25B v4 / 37B v6) */
-#define ADAPTX_PKT_FLAG_WITH_ADDRS 0x10 /* FIND_NODE_RSP entries carry 6B IPv4:port endpoint (38B/entry) */
+#define ADAPTX_PKT_FLAG_WITH_ADDRS 0x10 /* Address-bearing peer entries; layout is message-specific (NEIGHBORS/FIND_NODE_RSP) */
 #define ADAPTX_PKT_FLAG_COMPACT    0x20 /* v9c: 24B/peer compact FIND_NODE_RSP (20 peers in 501B) */
 
 /* === Device class capabilities === */
@@ -1374,6 +1374,22 @@ int32_t adaptx_wire_read_neighbors(const uint8_t* buf, uint16_t buf_len,
                                     uint8_t max_count,
                                     uint8_t* out_count);
 
+ADAPTX_EXPORT("adaptx_wire_write_neighbors_addrs")
+int32_t adaptx_wire_write_neighbors_addrs(uint8_t* buf, uint16_t buf_len,
+                                           uint32_t src_id,
+                                           const adaptx_neighbor_t* entries,
+                                           const uint8_t addrs[][ADAPTX_ADDR_SIZE],
+                                           const uint8_t* addr_lens,
+                                           uint8_t count);
+
+ADAPTX_EXPORT("adaptx_wire_read_neighbors_addrs")
+int32_t adaptx_wire_read_neighbors_addrs(const uint8_t* buf, uint16_t buf_len,
+                                          adaptx_neighbor_t* entries,
+                                          uint8_t addrs[][ADAPTX_ADDR_SIZE],
+                                          uint8_t* addr_lens,
+                                          uint8_t max_count,
+                                          uint8_t* out_count);
+
 /* ROUTE */
 ADAPTX_EXPORT("adaptx_wire_write_route")
 int32_t adaptx_wire_write_route(uint8_t* buf, uint16_t buf_len,
@@ -1589,6 +1605,8 @@ int32_t adaptx_bootstrap_handle_join(
     uint8_t my_device_class,
     const uint8_t* join_data, uint16_t join_len,
     const uint8_t* from_addr, uint8_t addr_len,
+    const uint8_t neighbor_addrs[][ADAPTX_ADDR_SIZE],
+    const uint8_t* neighbor_addr_lens,
     uint8_t* out_buf, uint16_t out_buf_len,
     uint16_t* out_len);
 

@@ -315,7 +315,7 @@ static int tracker_announce_one(const uint8_t *endpoint, uint8_t endpoint_len,
         .event_handler = tracker_http_event,
         .user_data = &response,
         .crt_bundle_attach = esp_crt_bundle_attach,
-        .addr_type = ipv6 ? HTTP_ADDR_TYPE_INET6 : HTTP_ADDR_TYPE_INET
+        /* Tracker HTTP routing is independent of the advertised peer endpoint. */
     };
 
     esp_http_client_handle_t client = esp_http_client_init(&config);
