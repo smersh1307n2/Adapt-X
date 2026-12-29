@@ -1406,15 +1406,31 @@ public sealed class AdaptXNode : IAsyncDisposable
 
     private static UdpClient? CreateUdpSocket(int bindPort)
     {
+        // Prefer one dual-mode IPv6 socket: it accepts native IPv6 endpoints and
+        // IPv4-mapped traffic on the same port, so the receive loop sees both families.
+        UdpClient? udp6 = null;
         try
         {
-            var udp = new UdpClient(AddressFamily.InterNetwork);
-            udp.Client.Bind(new IPEndPoint(IPAddress.Any, bindPort));
-            return udp;
+            udp6 = new UdpClient(AddressFamily.InterNetworkV6);
+            udp6.Client.DualMode = true;
+            udp6.Client.Bind(new IPEndPoint(IPAddress.IPv6Any, bindPort));
+            return udp6;
         }
         catch (Exception ex) when (ex is System.Net.Sockets.SocketException or UnauthorizedAccessException)
         {
-            // UDP unavailable in this environment (e.g. web hosting)
+            udp6?.Dispose();
+        }
+
+        // Compatibility fallback for hosts without IPv6/dual-mode socket support.
+        try
+        {
+            var udp4 = new UdpClient(AddressFamily.InterNetwork);
+            udp4.Client.Bind(new IPEndPoint(IPAddress.Any, bindPort));
+            return udp4;
+        }
+        catch (Exception ex) when (ex is System.Net.Sockets.SocketException or UnauthorizedAccessException)
+        {
+            // UDP unavailable in this environment (e.g. web hosting).
             return null;
         }
     }
