@@ -82,6 +82,7 @@ public sealed class AdaptXNode : IAsyncDisposable
     // Desktop: MAX_PACKET=512, MISC_OFFSET=1800
     // ESP32:   MAX_PACKET=256, MISC_OFFSET=900
     private readonly int _maxPacket;
+    private readonly int _addrSize;
     private readonly int _miscOffset;
     private readonly int _outboxSize;
     private readonly int _dataOutboxSize;
@@ -191,22 +192,23 @@ public sealed class AdaptXNode : IAsyncDisposable
 
         // Read profile-dependent layout from WASM (Desktop vs ESP32 vs ESP32_SIM)
         _maxPacket      = _core.GetMaxPacket();
+        _addrSize       = _core.GetAddrSize();
         _miscOffset     = _core.GetMiscOffset();
         _outboxSize     = Math.Max(4, _core.GetOutboxSize()); // at least 4 for rxBudget
         _dataOutboxSize = Math.Max(2, _core.GetDataOutboxSize());
         // Wire buffer layout derived from MAX_PACKET (see adapt_x_config.h comments)
-        // adaptx_outgoing_t (packed): addr[6] + data[MAX_PACKET] + data_len[2] + addr_len[1]
-        int outgoingSlotSize    = 6 + _maxPacket + 2 + 1;  // e.g. 521 Desktop, 265 ESP32
+        // adaptx_outgoing_t (packed): addr[ADAPTX_ADDR_SIZE] + data[MAX_PACKET] + data_len[2] + addr_len[1]
+        int outgoingSlotSize    = _addrSize + _maxPacket + 2 + 1;
         int outgoingSlotPadded  = ((outgoingSlotSize + 7) / 8) * 8; // 8-byte align
         _outgoingSlotOffset     = 0;
         _deliveredSlotOffset    = outgoingSlotPadded;
-        // adaptx_delivered_t (packed): from_addr[6] + data[MAX_PACKET] + data_len[2]
-        int deliveredSlotSize   = 6 + _maxPacket + 2;      // e.g. 520 Desktop, 264 ESP32
+        // adaptx_delivered_t (packed): from_addr[ADAPTX_ADDR_SIZE] + data[MAX_PACKET] + data_len[2]
+        int deliveredSlotSize   = _addrSize + _maxPacket + 2;
         int deliveredSlotPadded = ((deliveredSlotSize + 7) / 8) * 8;
         _rxDataOffset           = _deliveredSlotOffset + deliveredSlotPadded;
         _rxFromOffset           = _rxDataOffset + _maxPacket;
         _stunReqOffset          = _miscOffset - 80;  // STUN temp buf before MISC
-        _outgoingDataLenOffset  = 6 + _maxPacket;    // data_len offset within outgoing slot
+        _outgoingDataLenOffset  = _addrSize + _maxPacket; // data_len offset within outgoing slot
         _nodeMapGetAllOffset    = _miscOffset + 136;  // ADAPTX_MISC_NODE_MAP_OFF=136
 
         if (options.CryptoKey is { Length: 32 })
@@ -1521,12 +1523,12 @@ public sealed class AdaptXNode : IAsyncDisposable
         while (_core.NodePollOutgoing(_nodePtr, outPtr) != 0)
         {
             // adaptx_outgoing_t layout:
-            //   addr[6]           @ offset 0
-            //   data[MAX_PACKET]  @ offset 6
-            //   data_len[2]       @ offset 6 + MAX_PACKET
-            //   addr_len[1]       @ offset 6 + MAX_PACKET + 2
-            int dataLenOff  = 6 + _maxPacket;       // = _outgoingDataLenOffset
-            int addrLenOff  = 6 + _maxPacket + 2;
+            //   addr[ADAPTX_ADDR_SIZE] @ offset 0
+            //   data[MAX_PACKET]       @ offset ADAPTX_ADDR_SIZE
+            //   data_len[2]            @ offset ADAPTX_ADDR_SIZE + MAX_PACKET
+            //   addr_len[1]            @ offset ADAPTX_ADDR_SIZE + MAX_PACKET + 2
+            int dataLenOff  = _addrSize + _maxPacket;
+            int addrLenOff  = _addrSize + _maxPacket + 2;
 
             byte[] lenBuf   = _core.ReadBytes(outPtr + dataLenOff, 2);
             int dataLen     = lenBuf[0] | (lenBuf[1] << 8);
@@ -1534,10 +1536,10 @@ public sealed class AdaptXNode : IAsyncDisposable
 
             byte[] addrLenB = _core.ReadBytes(outPtr + addrLenOff, 1);
             int addrLen     = addrLenB[0];
-            if (addrLen < 4 || addrLen > 6) continue;
+            if (addrLen != WasmCore.AddressSizeV4 && addrLen != _addrSize) continue;
 
             byte[] addr = _core.ReadBytes(outPtr + 0, addrLen);       // addr @ offset 0
-            byte[] data = _core.ReadBytes(outPtr + 6, dataLen);       // data @ offset 6
+            byte[] data = _core.ReadBytes(outPtr + _addrSize, dataLen); // data @ offset ADAPTX_ADDR_SIZE
             var endpoint = AddrToEndPoint(addr);
 
             if (_localEndpoint != null &&
