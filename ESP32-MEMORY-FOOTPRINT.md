@@ -86,8 +86,10 @@ The `MEM[core-init]` log reported `heap_delta=-4608` bytes: free heap increased 
 
 The static node object accounts for essentially the entire Adapt-X core BSS. The 8 KiB task stack is a separate runtime allocation and is not included in this BSS figure.
 
-The CI baseline is 588,144 bytes, while this locally flashed size-optimized image is 888,176 bytes (a 300,032-byte difference). The local test used a copy of the workstation's existing `sdkconfig`, with size optimization and 240 MHz selected; CI generates a separate clean `sdkconfig-ci-esp32`. These configurations are not yet aligned, so the difference must not be attributed to source-code growth until the Kconfig settings are compared and normalized.
+The CI baseline is 588,144 bytes, while this locally flashed size-optimized Wi-Fi image is 888,176 bytes (a 300,032-byte difference). The local test used a copy of the workstation's existing `sdkconfig`, with size optimization and 240 MHz selected; CI uses its generated default configuration and ESP-IDF 5.4.4, while the local toolchain identifies itself as `v5.4-dirty`.
+
+The linked component maps also differ materially: CI contributes only 3,997 bytes from `libnet80211.a` and 58 bytes from `libesp_wifi.a`, while the local Wi-Fi build contributes 145,409 and 4,113 bytes respectively. The physical-test UART confirms that the local image initializes the Wi-Fi driver and associates with the AP. Therefore, the 588 KiB CI image is not a like-for-like reference for the Wi-Fi-enabled board image. The exact build/configuration reason for the component-map difference remains open; do not attribute the 300,032-byte delta to Adapt-X source code until the two build environments are reconciled.
 
 ## Build artifact
 
-The corresponding CI run is [52534975200](https://github.com/smersh1307n2/Adapt-X/actions/runs/52534975200). Its ESP32 artifact contains the bootloader, partition table, application BIN, ELF, MAP, symbol table, and ESP-IDF size reports.
+The corresponding current-main CI run is [52539893318](https://github.com/smersh1307n2/Adapt-X/actions/runs/52539893318) (all four jobs passed). Its ESP32 artifact contains the bootloader, partition table, application BIN, ELF, MAP, symbol table, and ESP-IDF size reports.
