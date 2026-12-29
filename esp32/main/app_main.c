@@ -34,6 +34,7 @@
 #include "freertos/event_groups.h"
 
 #include "esp_system.h"
+#include "esp_heap_caps.h"
 #include "esp_wifi.h"
 #include "esp_event.h"
 #include "esp_log.h"
@@ -127,6 +128,25 @@ static void nvs_save_rejoin(const adaptx_node_t* node) {
 
 
 static const char *TAG = "ADAPTX";
+
+/* Runtime footprint telemetry: heap and ADAPT-X task stack. */
+static void log_memory_snapshot(const char *phase) {
+    const uint32_t heap_free = esp_get_free_heap_size();
+    const uint32_t heap_min = esp_get_minimum_free_heap_size();
+    const uint32_t heap_largest = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+    const uint32_t internal_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    const uint32_t stack_hwm = (uint32_t)uxTaskGetStackHighWaterMark(NULL) * sizeof(StackType_t);
+
+    ESP_LOGI(TAG,
+             "MEM[%s] heap_free=%lu heap_min=%lu heap_largest=%lu internal_free=%lu adaptx_stack_hwm=%lu",
+             phase,
+             (unsigned long)heap_free,
+             (unsigned long)heap_min,
+             (unsigned long)heap_largest,
+             (unsigned long)internal_free,
+             (unsigned long)stack_hwm);
+}
+
 
 /* ═══════════════════════════════════════════
  * WiFi
@@ -410,6 +430,8 @@ static void adaptx_task(void* pvParameters) {
         vTaskDelete(NULL);
         return;
     }
+    log_memory_snapshot("before-core");
+    const uint32_t heap_before_core = esp_get_free_heap_size();
     adaptx_node_t* node = adaptx_create_parts(node_id, 0, ADAPTX_DEV_MCU_STD);
     if (node == NULL) {
         ESP_LOGE(TAG, "ADAPT-X core node allocation failed");
@@ -420,6 +442,10 @@ static void adaptx_task(void* pvParameters) {
     /* Register ESP32 mbedTLS ChaCha20-Poly1305 callbacks. */
     adaptx_platform_t platform = adaptx_esp32_platform();
     adaptx_node_set_platform(node, &platform);
+    const uint32_t heap_after_core = esp_get_free_heap_size();
+    ESP_LOGI(TAG, "MEM[core-init] heap_delta=%ld bytes (node object is static BSS; see ELF symbol report)",
+             (long)heap_before_core - (long)heap_after_core);
+    log_memory_snapshot("after-core");
 
     ESP_LOGI(TAG, "Node created: id=0x%016llx", (unsigned long long)node_id);
 
@@ -727,6 +753,7 @@ static void adaptx_task(void* pvParameters) {
                 case 6: state_str = "DEGRADED"; break;
             }
 
+            log_memory_snapshot("runtime");
             ESP_LOGI(TAG, "[%lus] state=%s nb=%d sent=%lu recv=%lu fwd=%lu route=%lu/%lu",
                      (unsigned long)(stats.uptime_sec),
                      state_str,
