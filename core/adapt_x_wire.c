@@ -36,6 +36,9 @@ int32_t adaptx_get_wire_buf_size(void) { return ADAPTX_WIRE_BUF_SIZE; }
 ADAPTX_EXPORT("adaptx_get_max_packet")
 int32_t adaptx_get_max_packet(void) { return ADAPTX_MAX_PACKET; }
 
+ADAPTX_EXPORT("adaptx_get_addr_size")
+int32_t adaptx_get_addr_size(void) { return ADAPTX_ADDR_SIZE; }
+
 ADAPTX_EXPORT("adaptx_get_stun_req_offset")
 int32_t adaptx_get_stun_req_offset(void) {
     /* STUN temp buf: MISC_OFFSET - 80 */

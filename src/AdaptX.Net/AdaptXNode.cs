@@ -82,6 +82,7 @@ public sealed class AdaptXNode : IAsyncDisposable
     // Desktop: MAX_PACKET=512, MISC_OFFSET=1800
     // ESP32:   MAX_PACKET=256, MISC_OFFSET=900
     private readonly int _maxPacket;
+    private readonly int _addrSize;
     private readonly int _miscOffset;
     private readonly int _outboxSize;
     private readonly int _dataOutboxSize;
@@ -191,22 +192,23 @@ public sealed class AdaptXNode : IAsyncDisposable
 
         // Read profile-dependent layout from WASM (Desktop vs ESP32 vs ESP32_SIM)
         _maxPacket      = _core.GetMaxPacket();
+        _addrSize       = _core.GetAddrSize();
         _miscOffset     = _core.GetMiscOffset();
         _outboxSize     = Math.Max(4, _core.GetOutboxSize()); // at least 4 for rxBudget
         _dataOutboxSize = Math.Max(2, _core.GetDataOutboxSize());
         // Wire buffer layout derived from MAX_PACKET (see adapt_x_config.h comments)
-        // adaptx_outgoing_t (packed): addr[6] + data[MAX_PACKET] + data_len[2] + addr_len[1]
-        int outgoingSlotSize    = 6 + _maxPacket + 2 + 1;  // e.g. 521 Desktop, 265 ESP32
+        // adaptx_outgoing_t (packed): addr[ADAPTX_ADDR_SIZE] + data[MAX_PACKET] + data_len[2] + addr_len[1]
+        int outgoingSlotSize    = _addrSize + _maxPacket + 2 + 1;
         int outgoingSlotPadded  = ((outgoingSlotSize + 7) / 8) * 8; // 8-byte align
         _outgoingSlotOffset     = 0;
         _deliveredSlotOffset    = outgoingSlotPadded;
-        // adaptx_delivered_t (packed): from_addr[6] + data[MAX_PACKET] + data_len[2]
-        int deliveredSlotSize   = 6 + _maxPacket + 2;      // e.g. 520 Desktop, 264 ESP32
+        // adaptx_delivered_t (packed): from_addr[ADAPTX_ADDR_SIZE] + data[MAX_PACKET] + data_len[2]
+        int deliveredSlotSize   = _addrSize + _maxPacket + 3;
         int deliveredSlotPadded = ((deliveredSlotSize + 7) / 8) * 8;
         _rxDataOffset           = _deliveredSlotOffset + deliveredSlotPadded;
         _rxFromOffset           = _rxDataOffset + _maxPacket;
         _stunReqOffset          = _miscOffset - 80;  // STUN temp buf before MISC
-        _outgoingDataLenOffset  = 6 + _maxPacket;    // data_len offset within outgoing slot
+        _outgoingDataLenOffset  = _addrSize + _maxPacket; // data_len offset within outgoing slot
         _nodeMapGetAllOffset    = _miscOffset + 136;  // ADAPTX_MISC_NODE_MAP_OFF=136
 
         if (options.CryptoKey is { Length: 32 })
@@ -1404,15 +1406,31 @@ public sealed class AdaptXNode : IAsyncDisposable
 
     private static UdpClient? CreateUdpSocket(int bindPort)
     {
+        // Prefer one dual-mode IPv6 socket: it accepts native IPv6 endpoints and
+        // IPv4-mapped traffic on the same port, so the receive loop sees both families.
+        UdpClient? udp6 = null;
         try
         {
-            var udp = new UdpClient(AddressFamily.InterNetwork);
-            udp.Client.Bind(new IPEndPoint(IPAddress.Any, bindPort));
-            return udp;
+            udp6 = new UdpClient(AddressFamily.InterNetworkV6);
+            udp6.Client.DualMode = true;
+            udp6.Client.Bind(new IPEndPoint(IPAddress.IPv6Any, bindPort));
+            return udp6;
         }
         catch (Exception ex) when (ex is System.Net.Sockets.SocketException or UnauthorizedAccessException)
         {
-            // UDP unavailable in this environment (e.g. web hosting)
+            udp6?.Dispose();
+        }
+
+        // Compatibility fallback for hosts without IPv6/dual-mode socket support.
+        try
+        {
+            var udp4 = new UdpClient(AddressFamily.InterNetwork);
+            udp4.Client.Bind(new IPEndPoint(IPAddress.Any, bindPort));
+            return udp4;
+        }
+        catch (Exception ex) when (ex is System.Net.Sockets.SocketException or UnauthorizedAccessException)
+        {
+            // UDP unavailable in this environment (e.g. web hosting).
             return null;
         }
     }
@@ -1495,8 +1513,8 @@ public sealed class AdaptXNode : IAsyncDisposable
 
     // Buffer layout (offsets from _wireBuf) for ADAPTX_MAX_PACKET=512:
     // g_wire_buf in WASM is 4096 bytes — all offsets below are safe.
-    // 0     - 520 : outgoing slot  (addr[6] + data[512] + len[2] + addr_len[1])
-    // 600   - 1119: delivered slot (addr[6] + data[512] + len[2])
+    // 0     - 532 : outgoing slot  (addr[18] + data[512] + len[2] + addr_len[1])
+    // Dynamic: delivered slot (addr[18] + addr_len[1] + data[512] + len[2])
     // 1200  - 1711: rx data buffer (512 bytes)
     // 1712  - 1717: rx from addr   (6 bytes)
     // 1720  - 1799: STUN request/temp (80 bytes)
@@ -1505,11 +1523,11 @@ public sealed class AdaptXNode : IAsyncDisposable
     // Wire buffer layout offsets — computed dynamically in constructor from WASM profile.
     // (Desktop: MAX_PACKET=512, MISC_OFFSET=1800 | ESP32_SIM: MAX_PACKET=256, MISC_OFFSET=900)
     //
-    // adaptx_outgoing_t layout (packed):
-    //   data[MAX_PACKET]  @ offset 0
-    //   data_len[2]       @ offset MAX_PACKET
-    //   addr[6]           @ offset MAX_PACKET + 2
-    //   addr_len[1]       @ offset MAX_PACKET + 8
+    // adaptx_outgoing_t layout:
+    //   addr[ADAPTX_ADDR_SIZE] @ offset 0
+    //   data[MAX_PACKET]       @ offset ADAPTX_ADDR_SIZE
+    //   data_len[2]            @ offset ADAPTX_ADDR_SIZE + MAX_PACKET
+    //   addr_len[1]            @ offset ADAPTX_ADDR_SIZE + MAX_PACKET + 2
     private const int OutgoingDataOffset    = 0; // data starts at byte 0
 
     // Collect outgoing packets while holding _coreLock, return them for sending.
@@ -1521,12 +1539,12 @@ public sealed class AdaptXNode : IAsyncDisposable
         while (_core.NodePollOutgoing(_nodePtr, outPtr) != 0)
         {
             // adaptx_outgoing_t layout:
-            //   addr[6]           @ offset 0
-            //   data[MAX_PACKET]  @ offset 6
-            //   data_len[2]       @ offset 6 + MAX_PACKET
-            //   addr_len[1]       @ offset 6 + MAX_PACKET + 2
-            int dataLenOff  = 6 + _maxPacket;       // = _outgoingDataLenOffset
-            int addrLenOff  = 6 + _maxPacket + 2;
+            //   addr[ADAPTX_ADDR_SIZE] @ offset 0
+            //   data[MAX_PACKET]       @ offset ADAPTX_ADDR_SIZE
+            //   data_len[2]            @ offset ADAPTX_ADDR_SIZE + MAX_PACKET
+            //   addr_len[1]            @ offset ADAPTX_ADDR_SIZE + MAX_PACKET + 2
+            int dataLenOff  = _addrSize + _maxPacket;
+            int addrLenOff  = _addrSize + _maxPacket + 2;
 
             byte[] lenBuf   = _core.ReadBytes(outPtr + dataLenOff, 2);
             int dataLen     = lenBuf[0] | (lenBuf[1] << 8);
@@ -1534,10 +1552,10 @@ public sealed class AdaptXNode : IAsyncDisposable
 
             byte[] addrLenB = _core.ReadBytes(outPtr + addrLenOff, 1);
             int addrLen     = addrLenB[0];
-            if (addrLen < 4 || addrLen > 6) continue;
+            if (addrLen != 6 && addrLen != _addrSize) continue;
 
             byte[] addr = _core.ReadBytes(outPtr + 0, addrLen);       // addr @ offset 0
-            byte[] data = _core.ReadBytes(outPtr + 6, dataLen);       // data @ offset 6
+            byte[] data = _core.ReadBytes(outPtr + _addrSize, dataLen); // data @ offset ADAPTX_ADDR_SIZE
             var endpoint = AddrToEndPoint(addr);
 
             if (_localEndpoint != null &&
@@ -1606,12 +1624,15 @@ public sealed class AdaptXNode : IAsyncDisposable
         IPEndPoint? newPublic = null;
 
         int msgPtr = _wireBuf + _deliveredSlotOffset;
-        // delivered slot layout: from_addr[6] + data[MAX_PACKET] + data_len[2]
-        int deliveredDataOffset    = 6;
-        int deliveredDataLenOffset = 6 + _maxPacket;
+        // delivered slot layout: from_addr[ADAPTX_ADDR_SIZE] + data[MAX_PACKET] + data_len[2] + from_addr_len[1]
+        int deliveredDataOffset    = _addrSize;
+        int deliveredDataLenOffset = _addrSize + _maxPacket;
+        int deliveredAddrLenOffset = _addrSize + _maxPacket + 2;
         while (_core.NodePollDelivered(_nodePtr, msgPtr) != 0)
         {
-            byte[] fromAddr = _core.ReadBytes(msgPtr, 6);
+            int fromAddrLen = _core.ReadBytes(msgPtr + deliveredAddrLenOffset, 1)[0];
+            if (fromAddrLen != 6 && fromAddrLen != _addrSize) continue;
+            byte[] fromAddr = _core.ReadBytes(msgPtr, fromAddrLen);
             byte[] lenBytes = _core.ReadBytes(msgPtr + deliveredDataLenOffset, 2);
             int dataLen = lenBytes[0] | (lenBytes[1] << 8);
             if (dataLen <= 0 || dataLen > _maxPacket) continue;
@@ -1834,19 +1855,35 @@ public sealed class AdaptXNode : IAsyncDisposable
 
     private static byte[] EndPointToAddr(IPEndPoint ep)
     {
-        byte[] addr = new byte[6];
-        byte[] ip = ep.Address.MapToIPv4().GetAddressBytes();
-        Buffer.BlockCopy(ip, 0, addr, 0, 4);
-        addr[4] = (byte)(ep.Port >> 8);
-        addr[5] = (byte)(ep.Port & 0xFF);
+        IPAddress address = ep.Address;
+        if (address.IsIPv4MappedToIPv6)
+            address = address.MapToIPv4();
+
+        byte[] ip = address.GetAddressBytes();
+        byte[] addr = new byte[ip.Length + 2];
+        Buffer.BlockCopy(ip, 0, addr, 0, ip.Length);
+        addr[^2] = (byte)(ep.Port >> 8);
+        addr[^1] = (byte)(ep.Port & 0xFF);
         return addr;
     }
 
     private static IPEndPoint AddrToEndPoint(byte[] addr)
     {
-        var ip = new IPAddress(new byte[] { addr[0], addr[1], addr[2], addr[3] });
-        int port = (addr[4] << 8) | addr[5];
-        return new IPEndPoint(ip, port);
+        if (addr.Length == 6)
+        {
+            var ip4 = new IPAddress(addr.AsSpan(0, 4));
+            int port4 = (addr[4] << 8) | addr[5];
+            return new IPEndPoint(ip4, port4);
+        }
+
+        if (addr.Length == 18)
+        {
+            var ip6 = new IPAddress(addr.AsSpan(0, 16));
+            int port6 = (addr[16] << 8) | addr[17];
+            return new IPEndPoint(ip6, port6);
+        }
+
+        throw new ArgumentException($"Unsupported packed endpoint length: {addr.Length}.", nameof(addr));
     }
 }
 

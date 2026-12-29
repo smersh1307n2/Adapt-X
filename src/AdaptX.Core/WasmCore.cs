@@ -55,6 +55,10 @@ public sealed class WasmCore : IDisposable
     public int GetMaxPacket()
         => (int)Fn("adaptx_get_max_packet").Invoke()!;
 
+    /// <summary>Get the fixed address-field size used by C/WASM packet structs (6 for IPv4-only, 18 for dual-stack).</summary>
+    public int GetAddrSize()
+        => (int)Fn("adaptx_get_addr_size").Invoke()!;
+
     /// <summary>Get profile-dependent total OUTBOX_SIZE (ctrl + data combined).</summary>
     public int GetOutboxSize()
         => (int)Fn("adaptx_get_outbox_size").Invoke()!;
@@ -446,10 +450,12 @@ public sealed class WasmCore : IDisposable
     public int NodePollOutgoing(int nodePtr, int outPtr)
         => (int)Fn("adaptx_poll_outgoing").Invoke(nodePtr, outPtr)!;
 
-    // adaptx_delivered_t layout: from_addr[6] + data[ADAPTX_MAX_PACKET] + data_len(2)
-    public const int DeliveredSize = 520;                 // 6 + 512 + 2
-    public const int DeliveredDataOffset = 6;
-    public const int DeliveredDataLenOffset = 518;        // 6 + 512
+    // adaptx_delivered_t layout is profile-dependent and uses the fixed address field.
+    public const int AddressSizeV4 = 6;
+    public int DeliveredSize => (GetAddrSize() + GetMaxPacket() + 4) & ~1;
+    public int DeliveredDataOffset => GetAddrSize();
+    public int DeliveredDataLenOffset => GetAddrSize() + GetMaxPacket();
+    public int DeliveredAddressLengthOffset => GetAddrSize() + GetMaxPacket() + 2;
 
     public int NodePollDelivered(int nodePtr, int outPtr)
         => (int)Fn("adaptx_poll_delivered").Invoke(nodePtr, outPtr)!;

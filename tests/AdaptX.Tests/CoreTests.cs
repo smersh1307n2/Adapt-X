@@ -733,22 +733,23 @@ public class NodeOrchestratorTests : IDisposable
         _core.NodeTick(nodePtr, 1000);
 
         // Poll outgoing — should have the JOIN packet
-        // adaptx_outgoing_t is: addr[6] + data[256] + data_len(2) + addr_len(1) = 265 bytes
+        // adaptx_outgoing_t is: addr[ADAPTX_ADDR_SIZE] + data[MAX_PACKET] + data_len(2) + addr_len(1).
         int outPtr = buf + 220;  // use area after addr
         // Ensure enough space — outgoing struct is ~265 bytes
         // Try polling
         int hasPacket = _core.NodePollOutgoing(nodePtr, outPtr);
         Assert.Equal(1, hasPacket); // true = 1
 
-        // Read the packet data — first 6 bytes = addr, then 256 bytes = data, then 2 bytes = data_len
+        // Outgoing struct reserves the configured address field (18 bytes in dual-stack mode).
+        int addrSize = _core.GetAddrSize();
         byte[] addr = _core.ReadBytes(outPtr, 6);
         Assert.Equal(127, addr[0]);
         Assert.Equal(0, addr[1]);
         Assert.Equal(0, addr[2]);
         Assert.Equal(1, addr[3]);
 
-        // Read message type from data (after addr[6])
-        byte[] msgType = _core.ReadBytes(outPtr + 6, 1);
+        // Read message type from data after the full address field.
+        byte[] msgType = _core.ReadBytes(outPtr + addrSize, 1);
         Assert.Equal(0x10, msgType[0]); // JOIN
 
         // No more packets
@@ -776,11 +777,12 @@ public class NodeOrchestratorTests : IDisposable
 
         // Poll outgoing — should have a PONG response
         int outPtr = buf + 210;
+        int addrSize = _core.GetAddrSize();
         int hasPacket = _core.NodePollOutgoing(nodePtr, outPtr);
         Assert.Equal(1, hasPacket);
 
-        // Verify it's a PONG (type = 0x02 at data offset 6 in outgoing struct)
-        byte[] msgType = _core.ReadBytes(outPtr + 6, 1);
+        // Verify it's a PONG at the profile-dependent data offset.
+        byte[] msgType = _core.ReadBytes(outPtr + addrSize, 1);
         Assert.Equal(0x02, msgType[0]); // PONG
 
         _core.NodeDestroy(nodePtr);

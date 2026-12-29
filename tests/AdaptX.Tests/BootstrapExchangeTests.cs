@@ -111,12 +111,13 @@ public sealed class BootstrapExchangeTests
         int outPtr = core.WireGetBuf() + 256;
         Assert.Equal(1, core.NodePollOutgoing(node, outPtr));
 
-        byte[] addrLenBytes = core.ReadBytes(outPtr + 6 + maxPacket + 2, 1);
+        int addrSize = core.GetAddrSize();
+        byte[] addrLenBytes = core.ReadBytes(outPtr + addrSize + maxPacket + 2, 1);
         int addrLen = addrLenBytes[0];
         byte[] address = core.ReadBytes(outPtr, addrLen);
-        byte[] lenBytes = core.ReadBytes(outPtr + 6 + maxPacket, 2);
+        byte[] lenBytes = core.ReadBytes(outPtr + addrSize + maxPacket, 2);
         int dataLen = lenBytes[0] | (lenBytes[1] << 8);
-        byte[] data = core.ReadBytes(outPtr + 6, dataLen);
+        byte[] data = core.ReadBytes(outPtr + addrSize, dataLen);
         return (address, data);
     }
 
@@ -148,8 +149,9 @@ public sealed class BootstrapExchangeTests
         int maxPacket = core.GetMaxPacket();
         int outPtr = core.WireGetBuf() + 256;
         Assert.Equal(1, core.NodePollDelivered(node, outPtr));
-        byte[] lenBytes = core.ReadBytes(outPtr + 6 + maxPacket, 2);
+        int addrSize = core.GetAddrSize();
+        byte[] lenBytes = core.ReadBytes(outPtr + addrSize + maxPacket, 2);
         int dataLen = lenBytes[0] | (lenBytes[1] << 8);
-        return core.ReadBytes(outPtr + 6, dataLen);
+        return core.ReadBytes(outPtr + addrSize, dataLen);
     }
 }

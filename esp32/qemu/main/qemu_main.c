@@ -110,9 +110,9 @@ static bool bloom_equal(adaptx_bloom_t a, adaptx_bloom_t b) {
 }
 
 static bool test_esp32_neighbor_churn(void) {
-    /* This firmware is compiled with ADAPTX_PROFILE_ESP32: 12 neighbors,
-       8 control-outbox slots, 128-bit Bloom. */
-    if (ADAPTX_MAX_NEIGHBORS != 12 || ADAPTX_CTRL_OUTBOX_SIZE != 8 ||
+    /* Track the current ESP32 scale profile: 48 neighbors, 12 control-outbox
+       slots, and a 128-bit Bloom filter. Keep this guard aligned with config. */
+    if (ADAPTX_MAX_NEIGHBORS != 48 || ADAPTX_CTRL_OUTBOX_SIZE != 12 ||
         ADAPTX_BLOOM_BITS != 128) {
         ESP_LOGE(TAG, "FAIL: wrong ESP32 profile: neighbors=%u ctrl=%u bloom=%u",
                  (unsigned)ADAPTX_MAX_NEIGHBORS,
