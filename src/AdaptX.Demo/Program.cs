@@ -351,6 +351,9 @@ static DemoNode CreateInteractiveNode(string[] parts, string? beaconUrl = null, 
         Transport           = isHttp ? AdaptXTransport.Http : AdaptXTransport.Udp,
         HttpRelayUrl        = relayUrl,
         BeaconUrl           = beaconUrl,
+        TrackerRefreshIntervalOverrideSeconds = int.TryParse(
+            Environment.GetEnvironmentVariable("ADAPTX_TRACKER_REFRESH_OVERRIDE_SECONDS"),
+            out int trackerRefreshOverride) ? trackerRefreshOverride : 0,
         HttpBootstrapUrl    = isHttp && relayUrl != null ? $"{relayUrl.TrimEnd('/')}/seeds.json" : null,
     };
 

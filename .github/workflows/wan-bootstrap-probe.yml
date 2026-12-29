@@ -5,6 +5,9 @@ name: Adapt-X WAN bootstrap probe
 
 on:
   workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/wan-bootstrap-probe.yml'
 
 permissions:
   contents: read
@@ -41,6 +44,8 @@ jobs:
         run: dotnet build src/AdaptX.Demo/AdaptX.Demo.csproj --configuration Release
 
       - name: Run WAN bootstrap node for four minutes
+        env:
+          ADAPTX_TRACKER_REFRESH_OVERRIDE_SECONDS: 60
         shell: bash
         run: |
           set +e

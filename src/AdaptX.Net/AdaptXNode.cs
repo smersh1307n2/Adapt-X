@@ -355,7 +355,7 @@ public sealed class AdaptXNode : IAsyncDisposable
                 $"[Tracker] STUN {stunEndpoint} announced; peers={result.Peers.Count}, newCandidates={added}, " +
                 $"refresh={result.RefreshIntervalSeconds}s, trackerOk={result.Succeeded}");
 
-            int refreshSeconds = result.Succeeded ? result.RefreshIntervalSeconds : 60;
+            int refreshSeconds = ResolveTrackerRefreshSeconds(result.Succeeded ? result.RefreshIntervalSeconds : 60);
             _trackerRefreshTask = Task.Run(
                 () => TrackerRefreshLoopAsync(refreshSeconds, _cts.Token));
         }
@@ -428,7 +428,7 @@ public sealed class AdaptXNode : IAsyncDisposable
                 _lastTrackerAttemptEndpoint = endpoint;
                 if (result.Succeeded)
                     _lastTrackerEndpoint = endpoint;
-                int refreshSeconds = result.Succeeded ? result.RefreshIntervalSeconds : 60;
+                int refreshSeconds = ResolveTrackerRefreshSeconds(result.Succeeded ? result.RefreshIntervalSeconds : 60);
                 Console.WriteLine(
                     $"[Tracker] STUN {endpoint} announced; peers={result.Peers.Count}, " +
                     $"newCandidates={added}, trackerOk={result.Succeeded}");
@@ -448,9 +448,17 @@ public sealed class AdaptXNode : IAsyncDisposable
         }
     }
 
+    private int ResolveTrackerRefreshSeconds(int trackerSeconds)
+    {
+        int requested = _options.TrackerRefreshIntervalOverrideSeconds;
+        return requested >= 60
+            ? Math.Clamp(requested, 60, 86400)
+            : Math.Clamp(trackerSeconds, 60, 86400);
+    }
+
     private async Task TrackerRefreshLoopAsync(int refreshSeconds, CancellationToken ct)
     {
-        refreshSeconds = Math.Clamp(refreshSeconds, 60, 86400);
+        refreshSeconds = ResolveTrackerRefreshSeconds(refreshSeconds);
         DateTime nextRefresh = DateTime.UtcNow.AddSeconds(refreshSeconds);
 
         while (!ct.IsCancellationRequested)
@@ -478,7 +486,7 @@ public sealed class AdaptXNode : IAsyncDisposable
                 _lastTrackerAttemptEndpoint = current;
                 if (result.Succeeded)
                     _lastTrackerEndpoint = current;
-                refreshSeconds = result.Succeeded ? result.RefreshIntervalSeconds : 60;
+                refreshSeconds = ResolveTrackerRefreshSeconds(result.Succeeded ? result.RefreshIntervalSeconds : 60);
                 nextRefresh = DateTime.UtcNow.AddSeconds(refreshSeconds);
 
                 if (added > 0)

@@ -69,4 +69,7 @@ public sealed class AdaptXNodeOptions
     public string TrackerAnnounceUrl { get; init; } = "https://tracker.aburaya.live:443/announce";
     public string TrackerSwarmId { get; init; } = "adaptx-public-v1";
     public TimeSpan TrackerStunWaitTimeout { get; init; } = TimeSpan.FromSeconds(15);
+    // Opt-in diagnostic override; 0 follows the tracker-provided interval.
+    // Values below 60 are ignored to avoid excessive public tracker requests.
+    public int TrackerRefreshIntervalOverrideSeconds { get; init; } = 0;
 }
