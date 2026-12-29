@@ -49,9 +49,14 @@ jobs:
         shell: bash
         run: |
           set +e
-          timeout --signal=INT --kill-after=10s 240s bash -c \
-            "printf 'beacon\\nnode\\n' | dotnet run --project src/AdaptX.Demo/AdaptX.Demo.csproj --configuration Release --no-build" \
-            2>&1 | tee adaptx-wan-node.log
+          timeout --signal=INT --kill-after=10s 240s bash -c '
+            {
+              printf "beacon\\nnode B007000000000002\\n"
+              sleep 90
+              printf "send 1B1784FB8C086CDD2D386E202C362EEB ADAPTX-WAN-ACTIONS-TO-LOCAL\\n"
+              sleep 120
+            } | dotnet run --project src/AdaptX.Demo/AdaptX.Demo.csproj --configuration Release --no-build
+          ' 2>&1 | tee adaptx-wan-node.log
           status=${PIPESTATUS[0]}
           # GNU timeout returns 137 when the app ignores SIGINT and the kill-after
           # deadline expires. The four-minute probe is intentionally time-bounded.
