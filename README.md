@@ -51,6 +51,10 @@ Adapt-X — распределённая сеть узлов с собствен
 
 Первичные статические замеры и методика runtime-измерений вынесены в [ESP32-MEMORY-FOOTPRINT.md](ESP32-MEMORY-FOOTPRINT.md). Динамические показатели heap и фактический запас стека необходимо подтвердить на физической ESP32.
 
+## Wi-Fi на ESP32
+
+Для локального выбора сети скопируйте `esp32/main/wifi_credentials.example.h` в `esp32/main/wifi_credentials.h`, заполните профили и выберите `ADAPTX_WIFI_PROFILE_PHONE` или `ADAPTX_WIFI_PROFILE_HOME`. Файл с реальными паролями исключён из Git; если локального файла нет, используются значения из menuconfig. Для IPv6 STA создаёт link-local адрес при подключении; Wi-Fi power save отключён для стабильных сетевых испытаний.
+
 ## Сборка и тестирование
 
 См. [BUILD.md](BUILD.md) и проекты в `src/`, `tests/`, `esp32/`.

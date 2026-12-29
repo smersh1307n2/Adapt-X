@@ -48,6 +48,7 @@ __pycache__/
 **/secrets/
 **/*secret*
 **/*credentials*
+!esp32/main/wifi_credentials.example.h
 **/*private-key*
 **/*token*.txt
 

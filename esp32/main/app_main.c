@@ -83,12 +83,33 @@ static void nvs_save_rejoin(const adaptx_node_t* node) {
  * Configuration defaults (override via Kconfig)
  * ═══════════════════════════════════════════ */
 
+/* Optional local-only Wi-Fi profile. Copy wifi_credentials.example.h to
+ * wifi_credentials.h and fill in the credentials; the latter is git-ignored.
+ * Kconfig remains the fallback for builds without a local credentials file. */
+#if defined(__has_include)
+#  if __has_include("wifi_credentials.h")
+#    include "wifi_credentials.h"
+#  endif
+#endif
+
 #ifndef CONFIG_ADAPTX_WIFI_SSID
 #define CONFIG_ADAPTX_WIFI_SSID ""
 #endif
 
 #ifndef CONFIG_ADAPTX_WIFI_PASS
 #define CONFIG_ADAPTX_WIFI_PASS ""
+#endif
+
+#ifdef ADAPTX_WIFI_SSID
+#define ADAPTX_WIFI_SSID_VALUE ADAPTX_WIFI_SSID
+#else
+#define ADAPTX_WIFI_SSID_VALUE CONFIG_ADAPTX_WIFI_SSID
+#endif
+
+#ifdef ADAPTX_WIFI_PASS
+#define ADAPTX_WIFI_PASS_VALUE ADAPTX_WIFI_PASS
+#else
+#define ADAPTX_WIFI_PASS_VALUE CONFIG_ADAPTX_WIFI_PASS
 #endif
 
 #ifndef CONFIG_ADAPTX_UDP_PORT
@@ -167,6 +188,15 @@ static void event_handler(void* arg, esp_event_base_t event_base,
                            int32_t event_id, void* event_data) {
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
         esp_wifi_connect();
+    } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_CONNECTED) {
+        /* Start IPv6 SLAAC: lwIP needs the station link-local address before
+         * it can send Router Solicitations on networks with IPv6 uplink. */
+        if (s_sta_netif != NULL) {
+            esp_err_t ip6_err = esp_netif_create_ip6_linklocal(s_sta_netif);
+            if (ip6_err != ESP_OK && ip6_err != ESP_ERR_ESP_NETIF_INVALID_STATE) {
+                ESP_LOGW(TAG, "IPv6 link-local setup failed: %s", esp_err_to_name(ip6_err));
+            }
+        }
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
         if (s_retry_num < MAX_RETRY) {
             esp_wifi_connect();
@@ -187,11 +217,11 @@ static void event_handler(void* arg, esp_event_base_t event_base,
 }
 
 static esp_err_t wifi_init_sta(void) {
-    size_t ssid_len = strlen(CONFIG_ADAPTX_WIFI_SSID);
-    size_t pass_len = strlen(CONFIG_ADAPTX_WIFI_PASS);
+    size_t ssid_len = strlen(ADAPTX_WIFI_SSID_VALUE);
+    size_t pass_len = strlen(ADAPTX_WIFI_PASS_VALUE);
     if (ssid_len == 0 || ssid_len > 32 || pass_len > 63 ||
         (pass_len > 0 && pass_len < 8)) {
-        ESP_LOGE(TAG, "Invalid Wi-Fi config: set SSID and a valid password in menuconfig");
+        ESP_LOGE(TAG, "Invalid Wi-Fi config: set local wifi_credentials.h or menuconfig values");
         return ESP_ERR_INVALID_ARG;
     }
 
@@ -213,14 +243,21 @@ static esp_err_t wifi_init_sta(void) {
                     &event_handler, NULL, &inst_got_ip));
 
     wifi_config_t wifi_config = {0};
-    memcpy(wifi_config.sta.ssid, CONFIG_ADAPTX_WIFI_SSID, ssid_len);
-    memcpy(wifi_config.sta.password, CONFIG_ADAPTX_WIFI_PASS, pass_len);
+    memcpy(wifi_config.sta.ssid, ADAPTX_WIFI_SSID_VALUE, ssid_len);
+    memcpy(wifi_config.sta.password, ADAPTX_WIFI_PASS_VALUE, pass_len);
     wifi_config.sta.threshold.authmode = pass_len > 0 ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
+    wifi_config.sta.pmf_cfg.capable = true;
+    wifi_config.sta.pmf_cfg.required = false;
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    /* Keep station credentials in RAM: stale NVS Wi-Fi settings must not
+     * silently override the selected compile-time profile. */
+    ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
     ESP_ERROR_CHECK(esp_wifi_start());
+    /* Disable modem sleep for predictable connectivity during P2P tests. */
+    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
 
-    ESP_LOGI(TAG, "Connecting to WiFi '%s'...", CONFIG_ADAPTX_WIFI_SSID);
+    ESP_LOGI(TAG, "Connecting to WiFi '%s'...", ADAPTX_WIFI_SSID_VALUE);
 
     EventBits_t bits = xEventGroupWaitBits(s_wifi_event_group,
                         WIFI_CONNECTED_BIT | WIFI_FAIL_BIT,
