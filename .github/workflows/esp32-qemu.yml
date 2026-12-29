@@ -1,0 +1,83 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-FileCopyrightText: Copyright (c) 2026 Smersh
+
+name: ESP32 QEMU runtime tests
+
+on:
+  push:
+    branches: [ main, "work/**", "ci/**" ]
+    paths:
+      - "core/**"
+      - "esp32/qemu/**"
+      - ".github/workflows/esp32-qemu.yml"
+  pull_request:
+    branches: [ main ]
+    paths:
+      - "core/**"
+      - "esp32/qemu/**"
+      - ".github/workflows/esp32-qemu.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: adaptx-esp32-qemu-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  qemu-runtime:
+    name: "${{ matrix.target }} QEMU runtime"
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:v5.4.1
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: esp32
+            qemu: qemu-system-xtensa
+          - target: esp32c3
+            qemu: qemu-system-riscv32
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Espressif QEMU
+        shell: bash
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends libgcrypt20 libglib2.0-0 libpixman-1-0 libsdl2-2.0-0 libslirp0
+          python "${IDF_PATH}/tools/idf_tools.py" install qemu-xtensa qemu-riscv32
+          source "${IDF_PATH}/export.sh"
+          "${{ matrix.qemu }}" --version
+
+      - name: Build ESP-IDF firmware (offline regression mode)
+        shell: bash
+        run: |
+          set -euo pipefail
+          source "${IDF_PATH}/export.sh"
+          BUILD_DIR="esp32/qemu/build-ci-${{ matrix.target }}"
+          SDKCONFIG="esp32/qemu/sdkconfig-ci-${{ matrix.target }}"
+          idf.py -C esp32/qemu -B "$BUILD_DIR" -D "SDKCONFIG=$SDKCONFIG" -DADAPTX_QEMU_OFFLINE_ONLY=ON set-target "${{ matrix.target }}"
+          idf.py -C esp32/qemu -B "$BUILD_DIR" -D "SDKCONFIG=$SDKCONFIG" -DADAPTX_QEMU_OFFLINE_ONLY=ON build
+
+      - name: Run firmware in Espressif QEMU
+        shell: bash
+        run: |
+          set -euo pipefail
+          source "${IDF_PATH}/export.sh"
+          python esp32/qemu/run_beacon_test.py \
+            --target "${{ matrix.target }}" \
+            --build-dir "build-ci-${{ matrix.target }}" \
+            --timeout 180 2>&1 | tee "qemu-${{ matrix.target }}.log"
+
+      - name: Upload QEMU UART logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-uart-${{ matrix.target }}
+          path: qemu-${{ matrix.target }}.log
+          if-no-files-found: warn
+          retention-days: 14
