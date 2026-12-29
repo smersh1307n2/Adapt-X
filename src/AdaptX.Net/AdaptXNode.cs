@@ -1536,7 +1536,7 @@ public sealed class AdaptXNode : IAsyncDisposable
 
             byte[] addrLenB = _core.ReadBytes(outPtr + addrLenOff, 1);
             int addrLen     = addrLenB[0];
-            if (addrLen != WasmCore.AddressSizeV4 && addrLen != _addrSize) continue;
+            if (addrLen != 6 && addrLen != _addrSize) continue;
 
             byte[] addr = _core.ReadBytes(outPtr + 0, addrLen);       // addr @ offset 0
             byte[] data = _core.ReadBytes(outPtr + _addrSize, dataLen); // data @ offset ADAPTX_ADDR_SIZE
@@ -1608,12 +1608,12 @@ public sealed class AdaptXNode : IAsyncDisposable
         IPEndPoint? newPublic = null;
 
         int msgPtr = _wireBuf + _deliveredSlotOffset;
-        // delivered slot layout: from_addr[6] + data[MAX_PACKET] + data_len[2]
-        int deliveredDataOffset    = 6;
-        int deliveredDataLenOffset = 6 + _maxPacket;
+        // delivered slot layout: from_addr[ADAPTX_ADDR_SIZE] + data[MAX_PACKET] + data_len[2]
+        int deliveredDataOffset    = _addrSize;
+        int deliveredDataLenOffset = _addrSize + _maxPacket;
         while (_core.NodePollDelivered(_nodePtr, msgPtr) != 0)
         {
-            byte[] fromAddr = _core.ReadBytes(msgPtr, 6);
+            byte[] fromAddr = _core.ReadBytes(msgPtr, _addrSize);
             byte[] lenBytes = _core.ReadBytes(msgPtr + deliveredDataLenOffset, 2);
             int dataLen = lenBytes[0] | (lenBytes[1] << 8);
             if (dataLen <= 0 || dataLen > _maxPacket) continue;
