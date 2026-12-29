@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-FileCopyrightText: Copyright (c) 2026 Smersh
+
+name: Adapt-X WAN bootstrap probe
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: adaptx-wan-bootstrap-probe
+  cancel-in-progress: false
+
+jobs:
+  wan-node:
+    name: Public STUN + tracker + UDP node
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install WASI SDK
+        run: |
+          SDK_VERSION=35.0
+          SDK_ARCHIVE="wasi-sdk-${SDK_VERSION}-x86_64-linux.tar.gz"
+          curl -fL --retry 3 "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-35/${SDK_ARCHIVE}" -o "/tmp/${SDK_ARCHIVE}"
+          echo "92848e3c1e3ba924d88489232ab916af7e7ff143ae9dd5f0e437ee0ba4e88d72  /tmp/${SDK_ARCHIVE}" | sha256sum --check
+          sudo tar -xzf "/tmp/${SDK_ARCHIVE}" -C /opt
+          sudo ln -sfn "/opt/wasi-sdk-${SDK_VERSION}-x86_64-linux" /opt/wasi-sdk
+          echo "WASI_SDK_PATH=/opt/wasi-sdk" >> "$GITHUB_ENV"
+
+      - name: Setup .NET 9
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 9.0.x
+
+      - name: Build Adapt-X demo node
+        run: dotnet build src/AdaptX.Demo/AdaptX.Demo.csproj --configuration Release
+
+      - name: Run WAN bootstrap node for four minutes
+        shell: bash
+        run: |
+          set +e
+          timeout --signal=INT --kill-after=10s 240s bash -c \
+            "printf 'beacon\\nnode\\n' | dotnet run --project src/AdaptX.Demo/AdaptX.Demo.csproj --configuration Release --no-build" \
+            2>&1 | tee adaptx-wan-node.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 124 ] && [ "$status" -ne 130 ] && [ "$status" -ne 0 ]; then
+            echo "WAN node exited unexpectedly: $status"
+            exit "$status"
+          fi
+          echo "WAN probe runtime finished (timeout is expected)."
+
+      - name: Upload WAN node diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: adaptx-wan-bootstrap-${{ github.run_id }}
+          path: adaptx-wan-node.log
+          if-no-files-found: warn
+          retention-days: 7
