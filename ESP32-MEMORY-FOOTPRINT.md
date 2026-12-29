@@ -5,16 +5,16 @@ SPDX-FileCopyrightText: Copyright (c) 2026 Smersh
 
 # ESP32 memory and firmware footprint
 
-Initial CI baseline from ESP-IDF 5.4.4, commit `835e2b87a2ce87e303df093d2dec7821219c8bbc`.
+Current main CI baseline from ESP-IDF 5.4.4, commit `807a084fc9a06f5e4463b1f8fb59b9bbbca020a4`.
 These are build-time/static measurements, not measurements from a running physical board.
 
 ## ESP32 (Xtensa)
 
 | Metric | Value |
 |---|---:|
-| Application `adapt_x_node.bin` | 588,128 bytes (574.3 KiB), `0x8F960` |
+| Application `adapt_x_node.bin` | 588,144 bytes (574.4 KiB), `0x8F970` |
 | Flash code (.text) | 409,206 bytes |
-| Flash data (.rodata + app descriptor) | 107,520 bytes |
+| Flash data (.rodata + app descriptor) | 107,536 bytes |
 | IRAM used | 59,514 / 131,072 bytes (45.41%) |
 | DRAM static (.bss + .data) | 41,448 / 180,736 bytes (22.93%) |
 | DRAM .bss | 29,712 bytes |
@@ -50,4 +50,4 @@ No physical-board heap or stack values are claimed by this CI report. Those valu
 
 ## Build artifact
 
-The corresponding CI run is [52530983928](https://github.com/smersh1307n2/Adapt-X/actions/runs/52530983928). Its ESP32 artifact contains the BIN, ELF, MAP, symbol table, and ESP-IDF size reports.
+The corresponding CI run is [52534975200](https://github.com/smersh1307n2/Adapt-X/actions/runs/52534975200). Its ESP32 artifact contains the bootloader, partition table, application BIN, ELF, MAP, symbol table, and ESP-IDF size reports.
