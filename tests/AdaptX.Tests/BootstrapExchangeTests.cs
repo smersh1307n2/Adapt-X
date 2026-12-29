@@ -150,8 +150,9 @@ public sealed class BootstrapExchangeTests
         int outPtr = core.WireGetBuf() + 256;
         Assert.Equal(1, core.NodePollDelivered(node, outPtr));
         int addrSize = core.GetAddrSize();
-        byte[] lenBytes = core.ReadBytes(outPtr + addrSize + maxPacket, 2);
+        int dataOffset = addrSize + 1;
+        byte[] lenBytes = core.ReadBytes(outPtr + dataOffset + maxPacket, 2);
         int dataLen = lenBytes[0] | (lenBytes[1] << 8);
-        return core.ReadBytes(outPtr + addrSize, dataLen);
+        return core.ReadBytes(outPtr + dataOffset, dataLen);
     }
 }
