@@ -203,7 +203,7 @@ public sealed class AdaptXNode : IAsyncDisposable
         _outgoingSlotOffset     = 0;
         _deliveredSlotOffset    = outgoingSlotPadded;
         // adaptx_delivered_t (packed): from_addr[ADAPTX_ADDR_SIZE] + data[MAX_PACKET] + data_len[2]
-        int deliveredSlotSize   = _addrSize + _maxPacket + 2;
+        int deliveredSlotSize   = _addrSize + 1 + _maxPacket + 2;
         int deliveredSlotPadded = ((deliveredSlotSize + 7) / 8) * 8;
         _rxDataOffset           = _deliveredSlotOffset + deliveredSlotPadded;
         _rxFromOffset           = _rxDataOffset + _maxPacket;
@@ -1608,12 +1608,15 @@ public sealed class AdaptXNode : IAsyncDisposable
         IPEndPoint? newPublic = null;
 
         int msgPtr = _wireBuf + _deliveredSlotOffset;
-        // delivered slot layout: from_addr[ADAPTX_ADDR_SIZE] + data[MAX_PACKET] + data_len[2]
-        int deliveredDataOffset    = _addrSize;
-        int deliveredDataLenOffset = _addrSize + _maxPacket;
+        // delivered slot layout: from_addr[ADAPTX_ADDR_SIZE] + from_addr_len[1] + data[MAX_PACKET] + data_len[2]
+        int deliveredAddrLenOffset = _addrSize;
+        int deliveredDataOffset    = _addrSize + 1;
+        int deliveredDataLenOffset = _addrSize + 1 + _maxPacket;
         while (_core.NodePollDelivered(_nodePtr, msgPtr) != 0)
         {
-            byte[] fromAddr = _core.ReadBytes(msgPtr, _addrSize);
+            int fromAddrLen = _core.ReadBytes(msgPtr + deliveredAddrLenOffset, 1)[0];
+            if (fromAddrLen != 6 && fromAddrLen != _addrSize) continue;
+            byte[] fromAddr = _core.ReadBytes(msgPtr, fromAddrLen);
             byte[] lenBytes = _core.ReadBytes(msgPtr + deliveredDataLenOffset, 2);
             int dataLen = lenBytes[0] | (lenBytes[1] << 8);
             if (dataLen <= 0 || dataLen > _maxPacket) continue;
