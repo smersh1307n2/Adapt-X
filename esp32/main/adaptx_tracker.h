@@ -15,5 +15,7 @@
 bool adaptx_tracker_start(uint64_t node_id, QueueHandle_t peer_queue,
                           const uint8_t stun_endpoint[6]);
 void adaptx_tracker_update_endpoint(const uint8_t stun_endpoint[6]);
+/* v9b: pause HTTPS/TLS tracker announces while mesh routing table is healthy. */
+void adaptx_tracker_set_paused(bool paused);
 
 #endif

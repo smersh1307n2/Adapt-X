@@ -52,6 +52,7 @@ static uint8_t s_stun_endpoint[6];
 static bool s_endpoint_ready;
 static portMUX_TYPE s_tracker_mux = portMUX_INITIALIZER_UNLOCKED;
 static bool s_task_started;
+static bool s_paused;
 
 static esp_err_t tracker_http_event(esp_http_client_event_t *event)
 {
@@ -359,10 +360,16 @@ static void tracker_task(void *arg)
     for (;;) {
         uint8_t endpoint[6];
         bool ready;
+        bool paused = false;
         portENTER_CRITICAL(&s_tracker_mux);
         ready = s_endpoint_ready;
+        paused = s_paused;
         memcpy(endpoint, s_stun_endpoint, sizeof(endpoint));
         portEXIT_CRITICAL(&s_tracker_mux);
+        if (paused) {
+            vTaskDelay(pdMS_TO_TICKS(2000));
+            continue;
+        }
 
         uint64_t now_ms = (uint64_t)(esp_timer_get_time() / 1000);
         bool changed = ready &&
@@ -434,6 +441,13 @@ bool adaptx_tracker_start(uint64_t node_id, QueueHandle_t peer_queue,
     return true;
 }
 
+void adaptx_tracker_set_paused(bool paused)
+{
+    portENTER_CRITICAL(&s_tracker_mux);
+    s_paused = paused;
+    portEXIT_CRITICAL(&s_tracker_mux);
+}
+
 void adaptx_tracker_update_endpoint(const uint8_t stun_endpoint[6])
 {
     if (!stun_endpoint) return;
@@ -451,6 +465,11 @@ bool adaptx_tracker_start(uint64_t node_id, QueueHandle_t peer_queue,
 {
     (void)node_id; (void)peer_queue; (void)stun_endpoint;
     return false;
+}
+
+void adaptx_tracker_set_paused(bool paused)
+{
+    (void)paused;
 }
 
 void adaptx_tracker_update_endpoint(const uint8_t stun_endpoint[6])

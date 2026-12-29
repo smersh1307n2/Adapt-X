@@ -79,6 +79,7 @@ struct adaptx_node {
     uint32_t                last_ping_ms;
     uint32_t                last_expire_ms;
     uint32_t                last_finger_ms;
+    uint32_t                last_holoid_check_ms; /* v9: periodic HoloID drift re-evaluation */
     uint8_t                 finger_probe_idx;  /* round-robin finger index */
     uint8_t                 ping_probe_idx;    /* round-robin direct-neighbor keepalive */
     uint32_t                boot_ms;
@@ -142,6 +143,23 @@ struct adaptx_node {
     adaptx_zc_cascade_t         zc_cascade;
     adaptx_nat_classify_t       nat_classify;
     adaptx_zc_fast_rejoin_t     zc_fast_rejoin;
+
+    /* v10: Direct Shortcut Cache (264B), Rate-Limiter (64B) & Anti-Sybil counters */
+    adaptx_shortcut_cache_t     shortcuts;
+    adaptx_find_rl_t            find_rl;
+    uint32_t                    sybil_drops;
+    uint32_t                    rl_drops;
+    uint32_t                    cookie_secret;
+    /* v10b: 8-slot route dedup ring (64B) for duplicate-free ADAPTX_RETX_MAX=1 */
+    uint64_t                    dedup_hashes[ADAPTX_ROUTE_DEDUP_SLOTS];
+    uint8_t                     dedup_head;
+    uint32_t                    dedup_drops;
+    /* v11: Standalone constant-time X25519 keypair (65B) & active lookup state */
+    uint8_t                     x25519_priv[32];
+    uint8_t                     x25519_pub[32];
+    uint8_t                     x25519_ready;
+    adaptx_lookup_t             active_lookup;
+    uint8_t                     active_lookup_on;
 
     /* Socket layer — dual mode: static pool OR dynamic via platform allocator.
      * When platform.mem_alloc is set: sock_active/sock_free are linked lists
@@ -713,7 +731,11 @@ adaptx_node_t* adaptx_create(adaptx_id_t node_id, uint8_t device_class) {
      * to HoloID-based ring automatically. */
     uint32_t ring_pos = adaptx_ring_position_from_node_id(node->node_id.lo);
     adaptx_nb_init(&node->neighbors, ring_pos);
+    node->neighbors.self_holo = node->holo_id;
     node->neighbors.ring_mode = 1;
+    /* v11: non-zero initial cookie_secret (upgraded via platform.random_bytes in set_platform) */
+    node->cookie_secret = truncate_id(node->node_id) ^ 0xA5A55A5Au;
+    if (node->cookie_secret == 0) node->cookie_secret = 0xC0FFEE42u;
 
     /* Socket layer: initialize static pool free list */
     node->sock_active = NULL;
@@ -743,6 +765,18 @@ void adaptx_destroy(adaptx_node_t* node) {
 void adaptx_node_set_platform(adaptx_node_t* node, const adaptx_platform_t* platform) {
     if (!node || !platform) return;
     node->platform = *platform;
+    /* v11: upgrade cookie_secret & initialize X25519 keypair from platform CSPRNG */
+    if (node->platform.random_bytes) {
+        uint8_t r4[4];
+        if (node->platform.random_bytes(r4, 4, node->platform.ctx) == 4) {
+            uint32_t s = ((uint32_t)r4[0] << 24) | ((uint32_t)r4[1] << 16) |
+                         ((uint32_t)r4[2] << 8)  |  (uint32_t)r4[3];
+            node->cookie_secret = s ? s : 0xC0FFEE42u;
+        }
+        if (!node->x25519_ready) {
+            (void)adaptx_node_x25519_init(node);
+        }
+    }
 }
 
 /* ═══════════════════════════════════════════
@@ -1168,8 +1202,20 @@ static void try_update_anchors(adaptx_node_t* node) {
         adaptx_holo_t zero_holo = {0, 0};
         if (ADAPTX_HOLO_EQ(new_holo, zero_holo)) new_holo = holoid_from_node_id(node->node_id);
         node->holo_id = new_holo;
+        node->neighbors.self_holo = new_holo;
         node->neighbors.ring_position = adaptx_ring_position(node->holo_id);
         node->neighbors.ring_mode = 0; /* HoloID ring */
+        /* v9: notify direct neighbors when HoloID changes */
+        uint8_t hupd[ADAPTX_HEADER_SIZE + 24];
+        int32_t hlen = adaptx_wire_write_holo_update(hupd, sizeof(hupd), node->node_id.lo, new_holo);
+        if (hlen > 0) {
+            for (uint8_t hi = 0; hi < node->neighbors.count; hi++) {
+                if (node->nb_addr_lens[hi] > 0) {
+                    outbox_push_ctrl(node, node->nb_addrs[hi], node->nb_addr_lens[hi],
+                                     hupd, (uint16_t)hlen);
+                }
+            }
+        }
     } else {
         /* LAN fallback: keep NodeID ring position */
         node->neighbors.ring_position = adaptx_ring_position_from_node_id(node->node_id.lo);
@@ -1213,6 +1259,18 @@ static void handle_pong(adaptx_node_t* node, const uint8_t* data, uint16_t len,
             node->nb_addr_lens[idx] = al;
             adaptx_nb_touch(&node->neighbors, (uint8_t)idx, uptime_sec(node, now_ms));
         }
+    }
+
+    /* v9: feed fast-rejoin tracker on every PONG while active */
+    if (node->zc_fast_rejoin.active) {
+        adaptx_zc_fast_rejoin_on_pong(&node->zc_fast_rejoin, holo_id);
+    }
+
+    /* v10/v12: record verified direct dual-stack peer endpoint in 8-slot Shortcut Cache */
+    if (from_addr && adaptx_addr_is_valid(addr_len)) {
+        uint16_t rtt_val = 0;
+        if (idx >= 0) rtt_val = node->neighbors.entries[idx].rtt_ema;
+        adaptx_shortcut_put_ex(&node->shortcuts, holo_id, from_addr, addr_len, rtt_val, uptime_sec(node, now_ms));
     }
 
     /* Try anchor selection + HoloID recomputation */
@@ -1935,6 +1993,26 @@ static void handle_route(adaptx_node_t* node, const uint8_t* data, uint16_t len,
             outbox_push_prio(node, from_addr, addr_len, ack, (uint16_t)ack_len);
         }
 
+        /* v10b: Deduplicate retried ROUTE packets (64B FNV-1a ring) AFTER sending ACK */
+        if (payload_len > 0) {
+            uint64_t dhash = 14695981039346656037ULL ^ (uint64_t)hdr.src_id;
+            for (uint16_t di = 0; di < payload_len; di++) {
+                dhash ^= (uint64_t)payload[di];
+                dhash *= 1099511628211ULL;
+            }
+            if (dhash == 0) dhash = 1;
+            uint8_t dup = 0;
+            for (uint8_t di = 0; di < ADAPTX_ROUTE_DEDUP_SLOTS; di++) {
+                if (node->dedup_hashes[di] == dhash) { dup = 1; break; }
+            }
+            if (dup) {
+                node->dedup_drops++;
+                return;
+            }
+            node->dedup_hashes[node->dedup_head] = dhash;
+            node->dedup_head = (uint8_t)((node->dedup_head + 1u) % ADAPTX_ROUTE_DEDUP_SLOTS);
+        }
+
         /* Try VNET payload first — exact match = direct delivery, not anchor */
         if (try_handle_vnet_payload(node, payload, payload_len, from_addr, addr_len, now_ms, 0, 0))
             return;
@@ -2262,6 +2340,13 @@ void adaptx_on_receive(adaptx_node_t* node,
                         const uint8_t* from_addr, uint8_t addr_len,
                         uint32_t now_ms) {
     if (len < 12) return; /* Minimum header size */
+    /* v12: canonicalize ::ffff:a.b.c.d:port -> 6B IPv4:port for consistent DHT/Sybil/RL */
+    uint8_t norm_from[ADAPTX_ADDR_SIZE];
+    if (from_addr && addr_len > 0 && addr_len <= ADAPTX_ADDR_SIZE) {
+        memcpy(norm_from, from_addr, addr_len);
+        adaptx_addr_normalize(norm_from, &addr_len);
+        from_addr = norm_from;
+    }
 
     node->stats.packets_received++;
 
@@ -2282,9 +2367,49 @@ void adaptx_on_receive(adaptx_node_t* node,
             break;
         case ADAPTX_MSG_ROUTE_ACK: {
             /* Remove from pending queue - delivery confirmed */
+            adaptx_packet_header_t ahdr;
             adaptx_holo_t ack_dst;
-            if (adaptx_wire_read_route_ack_dst(data, len, &ack_dst) >= 0) {
+            if (adaptx_wire_read_header(data, len, &ahdr) >= 0 &&
+                adaptx_wire_read_route_ack_dst(data, len, &ack_dst) >= 0) {
                 pending_remove(node, ack_dst);
+                /* v10b: forward ROUTE_ACK back along path when addressed to another node */
+                uint32_t my_trunc = truncate_id(node->node_id);
+                if (ahdr.dst_id != 0 && ahdr.dst_id != my_trunc && ahdr.ttl > 1) {
+                    int32_t fwd_idx = -1;
+                    for (uint8_t ni = 0; ni < node->neighbors.count; ni++) {
+                        if (node->nb_addr_lens[ni] == 0) continue;
+                        uint64_t nid_lo = node->neighbors.entries[ni].node_id_lo;
+                        uint32_t t_lo = (uint32_t)(nid_lo & 0xFFFFFFFFu) ^ (uint32_t)(nid_lo >> 32);
+                        if (t_lo == (uint32_t)ahdr.dst_id || nid_lo == ahdr.dst_id) {
+                            fwd_idx = (int32_t)ni;
+                            break;
+                        }
+                    }
+                    if (fwd_idx < 0) {
+                        for (uint8_t mi = 0; mi < ADAPTX_NODE_MAP_SIZE; mi++) {
+                            const adaptx_node_map_entry_t* me = &node->node_map[mi];
+                            if (!(me->flags & ADAPTX_NODE_MAP_FLAG_VALID)) continue;
+                            uint32_t t_lo = (uint32_t)(me->node_id & 0xFFFFFFFFu) ^ (uint32_t)(me->node_id >> 32);
+                            if (t_lo == (uint32_t)ahdr.dst_id || me->node_id == ahdr.dst_id) {
+                                adaptx_bloom_t vz = {0};
+                                int32_t r = adaptx_find_next_hop(&node->neighbors, node->holo_id,
+                                                                 me->holo_id,
+                                                                 adaptx_ring_position(me->holo_id), vz, 0);
+                                int8_t ci = (r >= 0) ? (int8_t)(r & 0xFF) : -1;
+                                if (ci >= 0 && node->nb_addr_lens[ci] > 0) fwd_idx = (int32_t)ci;
+                                break;
+                            }
+                        }
+                    }
+                    if (fwd_idx >= 0 && len <= ADAPTX_MAX_PACKET) {
+                        uint8_t fbuf[ADAPTX_MAX_PACKET];
+                        memcpy(fbuf, data, len);
+                        fbuf[2] = (uint8_t)(ahdr.ttl - 1);
+                        fbuf[3] = (uint8_t)(ahdr.hop_count + 1);
+                        outbox_push_prio(node, node->nb_addrs[fwd_idx],
+                                         node->nb_addr_lens[fwd_idx], fbuf, len);
+                    }
+                }
             }
             break;
         }
@@ -2389,7 +2514,50 @@ void adaptx_on_receive(adaptx_node_t* node,
             /* Treat as keepalive to open NAT mapping */
             break;
         }
+        case ADAPTX_MSG_PUNCH_INTRODUCE: {
+            /* v9: A asks us (C) to introduce it to target B so both start simultaneous punch */
+            adaptx_holo_t target_holo, req_holo;
+            uint8_t req_srflx[ADAPTX_ADDR_SIZE];
+            uint8_t req_alen = 0;
+            if (adaptx_wire_read_punch_introduce(data, len, &target_holo, &req_holo,
+                                                 req_srflx, &req_alen) >= 0 && req_alen > 0) {
+                int32_t tidx = adaptx_nb_find(&node->neighbors, target_holo);
+                if (tidx >= 0 && node->nb_addr_lens[tidx] > 0) {
+                    uint8_t trig[64];
+                    int32_t tlen = adaptx_wire_write_punch_trigger(
+                        trig, sizeof(trig), truncate_id(node->node_id),
+                        req_holo, req_srflx, req_alen);
+                    if (tlen > 0) {
+                        outbox_push_ctrl(node, node->nb_addrs[tidx],
+                                         node->nb_addr_lens[tidx],
+                                         trig, (uint16_t)tlen);
+                    }
+                    /* Also return target's endpoint back to requester as TRIGGER */
+                    tlen = adaptx_wire_write_punch_trigger(
+                        trig, sizeof(trig), truncate_id(node->node_id),
+                        target_holo, node->nb_addrs[tidx], node->nb_addr_lens[tidx]);
+                    if (tlen > 0) {
+                        outbox_push_ctrl(node, from_addr, addr_len,
+                                         trig, (uint16_t)tlen);
+                    }
+                }
+            }
+            break;
+        }
+        case ADAPTX_MSG_PUNCH_TRIGGER: {
+            /* v9: Introducer C tells us to punch directly toward peer_srflx */
+            adaptx_holo_t peer_holo;
+            uint8_t peer_srflx[ADAPTX_ADDR_SIZE];
+            uint8_t peer_alen = 0;
+            if (adaptx_wire_read_punch_trigger(data, len, &peer_holo,
+                                               peer_srflx, &peer_alen) >= 0 && peer_alen > 0) {
+                adaptx_punch_start(node, peer_srflx, peer_alen, peer_holo, now_ms);
+            }
+            break;
+        }
         case ADAPTX_MSG_RELAY_REQ: {
+            /* v9: Edge routers (ESP32/MCU) do not serve third-party transit relay */
+            if (!ADAPTX_DC_CAN_RELAY((uint8_t)node->device_class)) break;
             /* Relay request: another node can't reach target directly,
              * asking us to forward. Convert to ROUTE and send via routing. */
             adaptx_holo_t relay_target;
@@ -2454,11 +2622,26 @@ void adaptx_on_receive(adaptx_node_t* node,
              * If packet has VNET flag, also include VNET member info. */
             adaptx_packet_header_t hdr;
             if (adaptx_wire_read_header(data, len, &hdr) < 0) break;
+            /* v10/v11/v12: Dual-stack per-IP rate-limit (4/2s); valid 8B cookie passes */
+            if (from_addr && addr_len >= 4 &&
+                !adaptx_rate_limit_check_addr(&node->find_rl, from_addr, addr_len, now_ms)) {
+                uint8_t cookie_ok = 0;
+                if (adaptx_addr_is_valid(addr_len) && len >= ADAPTX_HEADER_SIZE + 16 + 8 &&
+                    !(hdr.flags & ADAPTX_PKT_FLAG_VNET)) {
+                    cookie_ok = adaptx_node_verify_cookie_addr(node, from_addr, addr_len, now_ms,
+                                                               data + ADAPTX_HEADER_SIZE + 16);
+                }
+                if (!cookie_ok) {
+                    node->rl_drops++;
+                    break;
+                }
+            }
 
             adaptx_holo_t target_holo;
             uint32_t vnet_id = 0;
             adaptx_holo_t sender_holo = {0, 0};
 
+            uint8_t want_compact = (hdr.flags & ADAPTX_PKT_FLAG_COMPACT) ? 1u : 0u;
             if (hdr.flags & ADAPTX_PKT_FLAG_VNET) {
                 if (adaptx_wire_read_find_node_req_vnet(data, len,
                         &target_holo, &vnet_id, &sender_holo) < 0) break;
@@ -2466,16 +2649,29 @@ void adaptx_on_receive(adaptx_node_t* node,
                 if (adaptx_wire_read_find_node_req(data, len, &target_holo) < 0) break;
             }
 
-            /* Limit entries to what fits in one packet */
+            /* v9 FIX: compute exact wire capacity (32B legacy / 38B with endpoint)
+             * and select K CLOSEST neighbors to target_holo by 128-bit XOR distance. */
             uint8_t resp_buf[ADAPTX_MAX_PACKET];
-            uint8_t max_entries = (ADAPTX_MAX_PACKET - 21) / 16;
-            uint8_t send_count = node->neighbors.count < max_entries
-                                 ? node->neighbors.count : max_entries;
+            uint8_t max_entries = (hdr.flags & ADAPTX_PKT_FLAG_VNET)
+                                  ? (uint8_t)((ADAPTX_MAX_PACKET - ADAPTX_HEADER_SIZE - 16 - 4 - 1) / ADAPTX_NEIGHBOR_WIRE_SIZE_CFG)
+                                  : (want_compact ? 12u : (uint8_t)ADAPTX_FIND_NODE_MAX_EXT);
+            if (max_entries > ADAPTX_MAX_NEIGHBORS) max_entries = ADAPTX_MAX_NEIGHBORS;
+            uint8_t closest_idx[ADAPTX_MAX_NEIGHBORS];
+            uint8_t send_count = adaptx_nb_select_closest(&node->neighbors, target_holo,
+                                                          closest_idx, max_entries);
 
-            /* If VNET request: mark neighbors that are VNET members and include us if we are member */
             adaptx_neighbor_t tmp[ADAPTX_MAX_NEIGHBORS + 1];
+            uint8_t tmp_addrs[ADAPTX_MAX_NEIGHBORS + 1][ADAPTX_ADDR_SIZE];
+            uint8_t tmp_addr_lens[ADAPTX_MAX_NEIGHBORS + 1];
             for (uint8_t i = 0; i < send_count; i++) {
-                tmp[i] = node->neighbors.entries[i];
+                uint8_t ci = closest_idx[i];
+                tmp[i] = node->neighbors.entries[ci];
+                tmp_addr_lens[i] = node->nb_addr_lens[ci];
+                if (tmp_addr_lens[i] > 0) {
+                    memcpy(tmp_addrs[i], node->nb_addrs[ci], ADAPTX_ADDR_SIZE);
+                } else {
+                    memset(tmp_addrs[i], 0, ADAPTX_ADDR_SIZE);
+                }
             }
 
             if (hdr.flags & ADAPTX_PKT_FLAG_VNET) {
@@ -2599,12 +2795,55 @@ void adaptx_on_receive(adaptx_node_t* node,
                     truncate_id(node->node_id),
                     target_holo, vnet_id,
                     tmp, send_count);
+            } else if (want_compact) {
+                /* v10/v12: use legacy 24B COMPACT if all peers are IPv4 (309B for 12 peers),
+                 * otherwise upgrade transparently to COMPACT_V6 dual-stack tagged format. */
+                uint8_t any_v6 = 0;
+                for (uint8_t i = 0; i < send_count; i++) {
+                    if (tmp_addr_lens[i] == 18) { any_v6 = 1; break; }
+                }
+                if (!any_v6) {
+                    adaptx_compact_peer_t cpeers[12];
+                    uint8_t cn = 0;
+                    for (uint8_t i = 0; i < send_count && cn < 12; i++) {
+                        if (tmp_addr_lens[i] != 6) continue;
+                        cpeers[cn].holo_id = tmp[i].holo_id;
+                        memcpy(cpeers[cn].addr, tmp_addrs[i], 6);
+                        cpeers[cn].flags = tmp[i].flags;
+                        uint16_t rq = (uint16_t)(tmp[i].rtt_ema / 4u);
+                        cpeers[cn].rtt_q = (uint8_t)(rq > 255u ? 255u : rq);
+                        cn++;
+                    }
+                    rsp_len = adaptx_wire_write_find_node_rsp_compact(
+                        resp_buf, sizeof(resp_buf),
+                        truncate_id(node->node_id),
+                        cpeers, cn);
+                } else {
+                    adaptx_compact_peer_ds_t dpeers[12];
+                    uint8_t cn = 0;
+                    for (uint8_t i = 0; i < send_count && cn < 12; i++) {
+                        if (!adaptx_addr_is_valid(tmp_addr_lens[i])) continue;
+                        dpeers[cn].holo_id = tmp[i].holo_id;
+                        memset(dpeers[cn].addr, 0, ADAPTX_ADDR_SIZE);
+                        memcpy(dpeers[cn].addr, tmp_addrs[i], tmp_addr_lens[i]);
+                        dpeers[cn].addr_len = tmp_addr_lens[i];
+                        dpeers[cn].flags = tmp[i].flags;
+                        uint16_t rq = (uint16_t)(tmp[i].rtt_ema / 4u);
+                        dpeers[cn].rtt_q = (uint8_t)(rq > 255u ? 255u : rq);
+                        cn++;
+                    }
+                    rsp_len = adaptx_wire_write_find_node_rsp_compact_ds(
+                        resp_buf, sizeof(resp_buf),
+                        truncate_id(node->node_id),
+                        dpeers, cn);
+                }
             } else {
-                rsp_len = adaptx_wire_write_find_node_rsp(
+                /* v9: embed real IPv4:port endpoints in FIND_NODE_RSP */
+                rsp_len = adaptx_wire_write_find_node_rsp_addrs(
                     resp_buf, sizeof(resp_buf),
                     truncate_id(node->node_id),
                     target_holo,
-                    tmp, send_count);
+                    tmp, tmp_addrs, tmp_addr_lens, send_count);
             }
             if (rsp_len > 0) {
                 /* Route RSP back via HoloID if sender_holo is known.
@@ -2644,6 +2883,9 @@ void adaptx_on_receive(adaptx_node_t* node,
             adaptx_holo_t target_holo;
             uint32_t vnet_id = 0;
             adaptx_neighbor_t found[ADAPTX_MAX_NEIGHBORS];
+            uint8_t found_addrs[ADAPTX_MAX_NEIGHBORS][ADAPTX_ADDR_SIZE];
+            uint8_t found_addr_lens[ADAPTX_MAX_NEIGHBORS];
+            memset(found_addr_lens, 0, sizeof(found_addr_lens));
             uint8_t found_count = 0;
 
             int rc;
@@ -2651,6 +2893,46 @@ void adaptx_on_receive(adaptx_node_t* node,
                 rc = adaptx_wire_read_find_node_rsp_vnet(data, len,
                         &target_holo, &vnet_id,
                         found, ADAPTX_MAX_NEIGHBORS, &found_count);
+            } else if (hdr.flags & ADAPTX_PKT_FLAG_COMPACT_V6) {
+                adaptx_compact_peer_ds_t dpeers[ADAPTX_MAX_NEIGHBORS];
+                uint64_t sid = 0;
+                rc = adaptx_wire_read_find_node_rsp_compact_ds(data, len, &sid, dpeers, ADAPTX_MAX_NEIGHBORS);
+                if (rc >= 0) {
+                    found_count = (uint8_t)rc;
+                    memset(&target_holo, 0, sizeof(target_holo));
+                    for (uint8_t i = 0; i < found_count; i++) {
+                        memset(&found[i], 0, sizeof(found[i]));
+                        found[i].holo_id = dpeers[i].holo_id;
+                        found[i].rtt_ema = (uint16_t)((uint16_t)dpeers[i].rtt_q * 4u);
+                        found[i].flags = dpeers[i].flags;
+                        uint8_t al = dpeers[i].addr_len;
+                        memcpy(found_addrs[i], dpeers[i].addr, al);
+                        adaptx_addr_normalize(found_addrs[i], &al);
+                        found_addr_lens[i] = al;
+                    }
+                }
+            } else if (hdr.flags & ADAPTX_PKT_FLAG_COMPACT) {
+                adaptx_compact_peer_t cpeers[ADAPTX_MAX_NEIGHBORS];
+                uint64_t sid = 0;
+                rc = adaptx_wire_read_find_node_rsp_compact(data, len, &sid, cpeers, ADAPTX_MAX_NEIGHBORS);
+                if (rc >= 0) {
+                    found_count = (uint8_t)rc;
+                    memset(&target_holo, 0, sizeof(target_holo));
+                    for (uint8_t i = 0; i < found_count; i++) {
+                        memset(&found[i], 0, sizeof(found[i]));
+                        found[i].holo_id = cpeers[i].holo_id;
+                        found[i].rtt_ema = (uint16_t)((uint16_t)cpeers[i].rtt_q * 4u);
+                        found[i].flags = cpeers[i].flags;
+                        memset(found_addrs[i], 0, ADAPTX_ADDR_SIZE);
+                        memcpy(found_addrs[i], cpeers[i].addr, 6);
+                        found_addr_lens[i] = 6;
+                    }
+                }
+            } else if (hdr.flags & ADAPTX_PKT_FLAG_WITH_ADDRS) {
+                rc = adaptx_wire_read_find_node_rsp_addrs(data, len,
+                        &target_holo,
+                        found, found_addrs, found_addr_lens,
+                        ADAPTX_MAX_NEIGHBORS, &found_count);
             } else {
                 rc = adaptx_wire_read_find_node_rsp(data, len,
                         &target_holo,
@@ -2664,29 +2946,31 @@ void adaptx_on_receive(adaptx_node_t* node,
                 peer_bloom = adaptx_bloom_add(peer_bloom, found[i].holo_id);
             }
 
-            /* Find the responding peer in our table (by addr) */
+            /* Find the responding peer in our table (by canonical dual-stack addr) */
             for (uint8_t i = 0; i < node->neighbors.count; i++) {
-                if (node->nb_addr_lens[i] > 0) {
-                    uint8_t al = node->nb_addr_lens[i];
-                    uint8_t match = 1;
-                    for (uint8_t b = 0; b < al; b++) {
-                        if (node->nb_addrs[i][b] != from_addr[b]) { match = 0; break; }
-                    }
-                    if (match) { node->nb_blooms[i] = peer_bloom; break; }
+                if (adaptx_addr_eq(node->nb_addrs[i], node->nb_addr_lens[i], from_addr, addr_len)) {
+                    node->nb_blooms[i] = peer_bloom;
+                    break;
                 }
             }
 
-            /* Merge neighbors */
+            /* Merge neighbors — v9/v12 FIX: accept real IPv4 (6B) or IPv6 (18B) endpoints,
+             * never poison unrelated peers with the responder's from_addr! */
             for (uint8_t i = 0; i < found_count; i++) {
                 if (ADAPTX_HOLO_EQ(found[i].holo_id, node->holo_id)) continue;
+                uint8_t ep_len = found_addr_lens[i];
+                uint8_t has_real_ep = adaptx_addr_is_valid(ep_len);
                 int32_t idx = adaptx_nb_find(&node->neighbors, found[i].holo_id);
-                if (idx >= 0 && node->nb_addr_lens[idx] == 0 && addr_len > 0) {
-                    /* Existing neighbor has no address — record proxy addr from RSP sender */
-                    uint8_t al = addr_len < ADAPTX_ADDR_SIZE ? addr_len : ADAPTX_ADDR_SIZE;
-                    memcpy(node->nb_addrs[idx], from_addr, al);
-                    node->nb_addr_lens[idx] = al;
+                if (idx >= 0 && node->nb_addr_lens[idx] == 0 && has_real_ep) {
+                    memset(node->nb_addrs[idx], 0, ADAPTX_ADDR_SIZE);
+                    memcpy(node->nb_addrs[idx], found_addrs[i], ep_len);
+                    node->nb_addr_lens[idx] = ep_len;
                 }
                 if (idx < 0) {
+                    /* v10/v12: Anti-Sybil public /24 (IPv4) & /64 (IPv6) subnet cap */
+                    if (has_real_ep && !adaptx_node_check_subnet(node, found_addrs[i], ep_len)) {
+                        continue;
+                    }
                     idx = node_nb_add(node,
                               found[i].holo_id,
                               found[i].node_id_lo,
@@ -2696,9 +2980,13 @@ void adaptx_on_receive(adaptx_node_t* node,
                               found[i].flags,
                               found[i].subnet_id);
                     if (idx >= 0) {
-                        uint8_t al = addr_len < ADAPTX_ADDR_SIZE ? addr_len : ADAPTX_ADDR_SIZE;
-                        memcpy(node->nb_addrs[idx], from_addr, al);
-                        node->nb_addr_lens[idx] = al;
+                        if (has_real_ep) {
+                            memset(node->nb_addrs[idx], 0, ADAPTX_ADDR_SIZE);
+                            memcpy(node->nb_addrs[idx], found_addrs[i], ep_len);
+                            node->nb_addr_lens[idx] = ep_len;
+                        } else {
+                            node->nb_addr_lens[idx] = 0;
+                        }
                     }
                 }
 
@@ -2716,6 +3004,45 @@ void adaptx_on_receive(adaptx_node_t* node,
                 }
             }
             adaptx_chord_update_successor(&node->neighbors);
+            /* v11: drive active zero-alloc iterative Kademlia lookup (alpha=3, K=32) */
+            if (node->active_lookup_on) {
+                for (uint8_t li = 0; li < found_count; li++) {
+                    if (adaptx_addr_is_valid(found_addr_lens[li])) {
+                        uint64_t cid = found[li].node_id_lo ? found[li].node_id_lo : found[li].holo_id.lo;
+                        (void)adaptx_lookup_add_candidate(&node->active_lookup, found[li].holo_id,
+                                                          cid, found_addrs[li], found_addr_lens[li]);
+                    }
+                }
+                /* Mark responder queried by matching hdr.src_id */
+                for (uint8_t qi = 0; qi < node->active_lookup.count; qi++) {
+                    if (node->active_lookup.entries[qi].state == ADAPTX_LOOKUP_INFLIGHT) {
+                        uint64_t ql = node->active_lookup.entries[qi].node_id_lo;
+                        uint32_t qt = (uint32_t)(ql & 0xFFFFFFFFu) ^ (uint32_t)(ql >> 32);
+                        if (qt == (uint32_t)hdr.src_id || (uint32_t)ql == (uint32_t)hdr.src_id) {
+                            adaptx_lookup_mark_queried_id(&node->active_lookup, ql);
+                            break;
+                        }
+                    }
+                }
+                if (!adaptx_lookup_is_done(&node->active_lookup)) {
+                    uint8_t qidx[ADAPTX_LOOKUP_ALPHA];
+                    uint8_t qn = adaptx_lookup_next_queries(&node->active_lookup,
+                                                            ADAPTX_LOOKUP_ALPHA, qidx);
+                    for (uint8_t k = 0; k < qn; k++) {
+                        const adaptx_lookup_entry_t* e = &node->active_lookup.entries[qidx[k]];
+                        if (adaptx_addr_is_valid(e->addr_len)) {
+                            uint8_t qb[48];
+                            int32_t ql = adaptx_wire_write_find_node_req(
+                                qb, sizeof(qb), truncate_id(node->node_id),
+                                node->active_lookup.target_holo);
+                            if (ql > 0) {
+                                qb[1] |= ADAPTX_PKT_FLAG_COMPACT;
+                                (void)outbox_push(node, e->addr, e->addr_len, qb, (uint16_t)ql);
+                            }
+                        }
+                    }
+                }
+            }
             break;
         }
 
@@ -3008,9 +3335,11 @@ void adaptx_tick(adaptx_node_t* node, uint32_t now_ms) {
          * queue capacity each interval and continue from the next neighbor. */
         if (node->neighbors.count > 0) {
             uint8_t count = node->neighbors.count;
+            uint8_t max_hot = (count < ADAPTX_MAX_HOT_PEERS) ? count : ADAPTX_MAX_HOT_PEERS;
             uint8_t budget = node->platform.on_tx
-                ? count
+                ? max_hot
                 : (uint8_t)(ADAPTX_CTRL_OUTBOX_SIZE - node->ctrl_count);
+            if (budget > max_hot) budget = max_hot;
             uint8_t scanned = 0;
             uint8_t sent = 0;
             uint8_t start_idx = (uint8_t)(node->ping_probe_idx % count);
@@ -3090,13 +3419,37 @@ void adaptx_tick(adaptx_node_t* node, uint32_t now_ms) {
             }
         }
 
+        /* v9b: On join/online (finger_probe_idx == 0), run Kademlia self-lookup
+         * FIND_NODE(self_holo) first so the node registers with its closest XOR peers. */
+        if (!use_coverage && node->finger_probe_idx == 0 && node->holoid_computed) {
+            target_holo = node->holo_id;
+            node->finger_probe_idx = 1;
+            use_coverage = 2;
+        }
         if (!use_coverage) {
-            /* All sectors covered — use Kademlia finger probing in hi word */
-            uint8_t fidx = node->finger_probe_idx;
-            if (fidx >= 64) fidx = 0;
-            target_holo.hi = node->holo_id.hi ^ ((uint64_t)1 << (63 - fidx));
-            target_holo.lo = node->holo_id.lo;
-            node->finger_probe_idx = (fidx + 1) % 64;
+            /* v9b: Prioritize empty top-20 CLZ distance buckets (covers N <= 1M+ nodes).
+             * Once all 20 prefix buckets are populated, gently refresh 0..23 round-robin. */
+            adaptx_nb_bucket_stats_t bstats;
+            adaptx_nb_bucket_stats(&node->neighbors, &bstats);
+            uint8_t bkt;
+            uint8_t start = (uint8_t)(node->finger_probe_idx % 20);
+            bkt = start;
+            if (bstats.first_empty_top20 != 255) {
+                /* Rotate across empty buckets in 0..19 so one sparse bucket never starves others */
+                for (uint8_t off = 0; off < 20; off++) {
+                    uint8_t cand_b = (uint8_t)((start + off) % 20);
+                    if (!(bstats.top24_mask & (1u << cand_b))) {
+                        bkt = cand_b;
+                        node->finger_probe_idx = (uint8_t)((cand_b + 1) % 20);
+                        break;
+                    }
+                }
+            } else {
+                uint8_t fidx = (uint8_t)(node->finger_probe_idx % 24);
+                bkt = fidx;
+                node->finger_probe_idx = (uint8_t)((fidx + 1) % 24);
+            }
+            target_holo = adaptx_nb_make_bucket_probe(node->holo_id, bkt);
         }
 
         /* Send FIND_NODE_REQ to a neighbor that can route us closer */
@@ -3118,10 +3471,37 @@ void adaptx_tick(adaptx_node_t* node, uint32_t now_ms) {
             int32_t req_len = adaptx_wire_write_find_node_req(buf, sizeof(buf),
                 truncate_id(node->node_id), target_holo);
             if (req_len > 0) {
+                /* v11: request compact 24B/peer FIND_NODE_RSP (309B for 12 peers, -37% Wi-Fi airtime) */
+                buf[1] |= ADAPTX_PKT_FLAG_COMPACT;
                 outbox_push(node, node->nb_addrs[send_idx],
                             node->nb_addr_lens[send_idx],
                             buf, (uint16_t)req_len);
             }
+        }
+    }
+
+    /* ── v9: Periodic HoloID drift check (re-enable recomputation when RTT shifts >15%) ── */
+    if (node->state >= ADAPTX_STATE_ONLINE &&
+        node->anchors_discovered >= ADAPTX_K_ANCHORS &&
+        (now_ms - node->last_holoid_check_ms) >= ADAPTX_HOLOID_DRIFT_MS) {
+        node->last_holoid_check_ms = now_ms;
+        uint8_t drifted = 0;
+        for (uint8_t k = 0; k < ADAPTX_K_ANCHORS; k++) {
+            int32_t aidx = adaptx_nb_find(&node->neighbors, node->anchor_ids[k]);
+            if (aidx < 0) { drifted = 1; break; }
+            uint16_t cur = node->neighbors.entries[aidx].rtt_ema;
+            uint16_t prev = node->anchor_rtt[k];
+            if (prev > 0) {
+                uint32_t diff = (cur > prev) ? (cur - prev) : (prev - cur);
+                if (diff * 100 >= (uint32_t)prev * ADAPTX_HOLOID_DRIFT_PCT) {
+                    drifted = 1;
+                    break;
+                }
+            }
+        }
+        if (drifted) {
+            node->holoid_computed = 0;
+            try_update_anchors(node);
         }
     }
 
@@ -3378,6 +3758,19 @@ bool adaptx_send(adaptx_node_t* node,
                         ADAPTX_MAX_TTL, 0,
                         dest_holo, route_payload_buf, (uint16_t)route_payload_len);
     if (pkt_len < 0) return false;
+
+    /* v11/v12: Dual-stack fast-path check in 8-slot Direct Shortcut Cache (1-hop) */
+    {
+        uint8_t sc_addr[ADAPTX_ADDR_SIZE];
+        uint8_t sc_len = 0;
+        if (adaptx_shortcut_get_ex(&node->shortcuts, dest_holo, uptime_sec(node, now_ms), sc_addr, &sc_len) >= 0) {
+            if (outbox_push(node, sc_addr, sc_len, buf, (uint16_t)pkt_len)) {
+                pending_add(node, dest_holo, sc_addr, sc_len,
+                            buf, (uint16_t)pkt_len, now_ms);
+                return true;
+            }
+        }
+    }
 
     /* Find next hop */
     /* For adaptx_send (no NodeID), always use HoloID-based ring position */
@@ -4200,6 +4593,13 @@ static void pending_tick(adaptx_node_t* node, uint32_t now_ms) {
                             node->pending[i].data_len)) {
                     /* Outbox full - will retry on next tick */
                 }
+            } else if (node->pending[i].dst_addr_len > 0) {
+                /* v10b: fallback to last known next-hop addr (e.g. direct peer / shortcut) */
+                (void)outbox_push(node,
+                                  node->pending[i].dst_addr,
+                                  node->pending[i].dst_addr_len,
+                                  node->pending[i].data,
+                                  node->pending[i].data_len);
             } else {
                 /* No route found - give up earlier */
                 node->pending[i].active = 0;
@@ -4235,6 +4635,121 @@ void adaptx_ack_packet(adaptx_node_t* node, adaptx_holo_t dst_holo) {
 }
 
 /* ═══════════════════════════════════════════
+ * v9 Diagnostics, Coordinated Punch & NVS Fast Rejoin Helpers
+ * ═══════════════════════════════════════════ */
+int32_t adaptx_get_node_sizeof(void) {
+    return (int32_t)sizeof(struct adaptx_node);
+}
+
+int32_t adaptx_punch_introduce(adaptx_node_t* node,
+                               adaptx_holo_t target_holo,
+                               const uint8_t* introducer_addr,
+                               uint8_t introducer_addr_len,
+                               uint32_t now_ms) {
+    (void)now_ms;
+    if (!node || !introducer_addr || introducer_addr_len == 0) return -1;
+    uint8_t my_srflx[ADAPTX_ADDR_SIZE];
+    uint8_t my_alen = 0;
+    if (node->ice.srflx_len > 0) {
+        my_alen = node->ice.srflx_len;
+        memcpy(my_srflx, node->ice.srflx_addr, my_alen);
+    } else if (node->nat.public_addr_len > 0) {
+        my_alen = node->nat.public_addr_len;
+        memcpy(my_srflx, node->nat.public_addr, my_alen);
+    } else {
+        return -1;
+    }
+    uint8_t buf[64];
+    int32_t len = adaptx_wire_write_punch_introduce(
+        buf, sizeof(buf), truncate_id(node->node_id),
+        target_holo, node->holo_id, my_srflx, my_alen);
+    if (len <= 0) return -1;
+    return outbox_push_ctrl(node, introducer_addr, introducer_addr_len,
+                            buf, (uint16_t)len) ? 1 : -1;
+}
+
+int32_t adaptx_node_get_nb_addr(const adaptx_node_t* node,
+                                adaptx_holo_t holo_id,
+                                uint8_t* out_addr,
+                                uint8_t max_len) {
+    if (!node || !out_addr || max_len == 0) return -1;
+    int32_t idx = adaptx_nb_find(&node->neighbors, holo_id);
+    if (idx < 0 || node->nb_addr_lens[idx] == 0) return 0;
+    uint8_t n = node->nb_addr_lens[idx];
+    if (max_len < n) return -1;
+    memcpy(out_addr, node->nb_addrs[idx], n);
+    return (int32_t)n;
+}
+
+int32_t adaptx_node_snapshot_rejoin(const adaptx_node_t* node,
+                                    uint8_t* out_buf, uint16_t max_len) {
+    if (!node || !out_buf) return -1;
+    adaptx_zc_fast_rejoin_t fr;
+    adaptx_zc_fast_rejoin_init(&fr);
+    for (uint8_t i = 0; i < node->neighbors.count && fr.count < ADAPTX_ZC_SAVED_NEIGHBORS_MAX; i++) {
+        uint8_t al = node->nb_addr_lens[i];
+        if (!adaptx_addr_is_valid(al)) continue;
+        uint8_t f = node->neighbors.entries[i].flags;
+        if ((f & (ADAPTX_FLAG_CAN_RELAY | ADAPTX_FLAG_IS_GATEWAY)) &&
+            !(f & ADAPTX_FLAG_NO_TRANSIT_RELAY)) {
+            adaptx_zc_saved_neighbor_t* s = &fr.neighbors[fr.count++];
+            s->holo_id = node->neighbors.entries[i].holo_id;
+            memset(s->addr, 0, ADAPTX_ADDR_SIZE);
+            memcpy(s->addr, node->nb_addrs[i], al);
+            s->addr_len = al;
+            s->rtt_ema = node->neighbors.entries[i].rtt_ema;
+        }
+    }
+    for (uint8_t i = 0; i < node->neighbors.count && fr.count < ADAPTX_ZC_SAVED_NEIGHBORS_MAX; i++) {
+        uint8_t al = node->nb_addr_lens[i];
+        if (!adaptx_addr_is_valid(al)) continue;
+        uint8_t dup = 0;
+        for (uint8_t j = 0; j < fr.count; j++) {
+            if (ADAPTX_HOLO_EQ(fr.neighbors[j].holo_id, node->neighbors.entries[i].holo_id)) {
+                dup = 1; break;
+            }
+        }
+        if (dup) continue;
+        adaptx_zc_saved_neighbor_t* s = &fr.neighbors[fr.count++];
+        s->holo_id = node->neighbors.entries[i].holo_id;
+        memset(s->addr, 0, ADAPTX_ADDR_SIZE);
+        memcpy(s->addr, node->nb_addrs[i], al);
+        s->addr_len = al;
+        s->rtt_ema = node->neighbors.entries[i].rtt_ema;
+    }
+    return adaptx_zc_fast_rejoin_save(&fr, out_buf, max_len);
+}
+
+int32_t adaptx_node_restore_rejoin(adaptx_node_t* node,
+                                   const uint8_t* in_buf, uint16_t len,
+                                   uint32_t now_ms) {
+    if (!node || !in_buf) return -1;
+    int32_t loaded = adaptx_zc_fast_rejoin_load(&node->zc_fast_rejoin, in_buf, len);
+    if (loaded <= 0) return loaded;
+    node->zc_fast_rejoin.active = 1;
+    node->zc_fast_rejoin.rejoin_start_ms = now_ms;
+    node->zc_fast_rejoin.pings_sent = 0;
+    node->zc_fast_rejoin.pongs_received = 0;
+    uint8_t ping_buf[64];
+    int32_t ping_len = adaptx_wire_write_ping(ping_buf, sizeof(ping_buf),
+                        truncate_id(node->node_id), now_ms, node->node_id.lo);
+    if (ping_len > 0) {
+        for (uint8_t i = 0; i < node->zc_fast_rejoin.count; i++) {
+            uint8_t al = node->zc_fast_rejoin.neighbors[i].addr_len;
+            if (adaptx_addr_is_valid(al)) {
+                if (outbox_push_ctrl(node,
+                                     node->zc_fast_rejoin.neighbors[i].addr,
+                                     al,
+                                     ping_buf, (uint16_t)ping_len)) {
+                    node->zc_fast_rejoin.pings_sent++;
+                }
+            }
+        }
+    }
+    return loaded;
+}
+
+/* ═══════════════════════════════════════════
  * Platform extensions: included here so they
  * have access to static helpers (outbox_push,
  * outbox_push_prio, truncate_id, pending_add, pending_remove)
@@ -4243,5 +4758,156 @@ void adaptx_ack_packet(adaptx_node_t* node, adaptx_holo_t dst_holo) {
 #include "adapt_x_punch.c"
 #include "adapt_x_relay.c"
 #include "adapt_x_crypto.c"
+#include "adapt_x_x25519.c"
 #include "adapt_x_node_bootstrap.c"
 #include "adapt_x_socket.c"
+
+/* ── v10/v12: Dual-stack anti-Sybil guard (/24 IPv4, /64 IPv6; LAN/ULA/LL exempt) ── */
+uint8_t adaptx_node_check_subnet(adaptx_node_t* node, const uint8_t* addr, uint8_t addr_len) {
+    if (!node || !addr || addr_len < 4) return 1;
+    if (adaptx_addr_is_lan(addr, addr_len)) return 1;
+    uint8_t cap = (addr_len >= 16 && !adaptx_addr_is_v4_mapped(addr, addr_len))
+                  ? ADAPTX_MAX_PER_SUBNET64
+                  : ADAPTX_MAX_PER_SUBNET24;
+    uint8_t same = 0;
+    for (uint8_t i = 0; i < node->neighbors.count; i++) {
+        if (adaptx_addr_same_subnet(node->nb_addrs[i], node->nb_addr_lens[i], addr, addr_len)) {
+            same++;
+            if (same >= cap) {
+                node->sybil_drops++;
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+uint8_t adaptx_node_check_subnet24(adaptx_node_t* node, const uint8_t* addr, uint8_t addr_len) {
+    return adaptx_node_check_subnet(node, addr, addr_len);
+}
+
+int32_t adaptx_node_shortcut_get_ex(adaptx_node_t* node, adaptx_holo_t dst,
+                                    uint32_t now_ms, uint8_t* out_addr, uint8_t* out_len) {
+    if (!node || !out_addr) return -1;
+    return adaptx_shortcut_get_ex(&node->shortcuts, dst, uptime_sec(node, now_ms), out_addr, out_len);
+}
+
+int32_t adaptx_node_shortcut_get(adaptx_node_t* node, adaptx_holo_t dst,
+                                 uint32_t now_ms, uint8_t out_addr[6]) {
+    if (!node || !out_addr) return -1;
+    return adaptx_shortcut_get(&node->shortcuts, dst, uptime_sec(node, now_ms), out_addr);
+}
+
+void adaptx_node_get_security_stats(const adaptx_node_t* node,
+                                    uint32_t* out_sybil_drops,
+                                    uint32_t* out_rl_drops,
+                                    uint32_t* out_shortcut_hits) {
+    if (!node) return;
+    if (out_sybil_drops) *out_sybil_drops = node->sybil_drops;
+    if (out_rl_drops) *out_rl_drops = node->rl_drops;
+    if (out_shortcut_hits) *out_shortcut_hits = node->shortcuts.total_hits;
+}
+
+uint32_t adaptx_node_get_dedup_drops(const adaptx_node_t* node) {
+    return node ? node->dedup_drops : 0;
+}
+
+/* ── v11: X25519 key management, stateless cookie & active Kademlia lookup APIs ── */
+int32_t adaptx_node_x25519_init(adaptx_node_t* node) {
+    if (!node) return -1;
+    if (!node->platform.random_bytes) return -2; /* require real CSPRNG */
+    if (node->platform.random_bytes(node->x25519_priv, 32, node->platform.ctx) != 32) return -1;
+    if (adaptx_x25519_public(node->x25519_pub, node->x25519_priv) != 0) return -1;
+    node->x25519_ready = 1;
+    return 0;
+}
+
+int32_t adaptx_node_x25519_get_pubkey(const adaptx_node_t* node, uint8_t out_pub[32]) {
+    if (!node || !out_pub || !node->x25519_ready) return -1;
+    memcpy(out_pub, node->x25519_pub, 32);
+    return 0;
+}
+
+int32_t adaptx_node_x25519_derive_session(adaptx_node_t* node,
+                                          const uint8_t peer_pub[32],
+                                          uint8_t out_session_key[32]) {
+    if (!node || !peer_pub || !out_session_key || !node->x25519_ready) return -1;
+    uint8_t shared[32];
+    if (adaptx_x25519_shared(shared, node->x25519_priv, peer_pub) != 0) return -1;
+    static const uint8_t label[12] = { 'A','X','2','5','5','1','9','S','E','S','S','1' };
+    adaptx_x25519_kdf(out_session_key, shared, label);
+    volatile uint8_t* vp = (volatile uint8_t*)shared;
+    for (int i = 0; i < 32; i++) vp[i] = 0;
+    return 0;
+}
+
+void adaptx_node_make_cookie(const adaptx_node_t* node, const uint8_t ip4[4],
+                             uint16_t port_be, uint32_t now_ms, uint8_t out_cookie[8]) {
+    if (!node || !ip4 || !out_cookie) return;
+    adaptx_cookie_make(node->cookie_secret, ip4, port_be, now_ms / 60000u, out_cookie);
+}
+
+uint8_t adaptx_node_verify_cookie(const adaptx_node_t* node, const uint8_t ip4[4],
+                                  uint16_t port_be, uint32_t now_ms, const uint8_t cookie[8]) {
+    if (!node || !ip4 || !cookie) return 0;
+    return adaptx_cookie_verify(node->cookie_secret, ip4, port_be, now_ms / 60000u, cookie);
+}
+
+void adaptx_node_make_cookie_addr(const adaptx_node_t* node, const uint8_t* addr,
+                                  uint8_t addr_len, uint32_t now_ms, uint8_t out_cookie[8]) {
+    if (!node || !addr || !out_cookie) return;
+    adaptx_cookie_make_addr(node->cookie_secret, addr, addr_len, now_ms / 60000u, out_cookie);
+}
+
+uint8_t adaptx_node_verify_cookie_addr(const adaptx_node_t* node, const uint8_t* addr,
+                                       uint8_t addr_len, uint32_t now_ms, const uint8_t cookie[8]) {
+    if (!node || !addr || !cookie) return 0;
+    return adaptx_cookie_verify_addr(node->cookie_secret, addr, addr_len, now_ms / 60000u, cookie);
+}
+
+int32_t adaptx_node_start_lookup(adaptx_node_t* node, adaptx_holo_t target_holo,
+                                 uint8_t max_rounds, uint32_t now_ms) {
+    (void)now_ms;
+    if (!node) return -1;
+    adaptx_lookup_init(&node->active_lookup, target_holo, max_rounds);
+    node->active_lookup_on = 1;
+    for (uint8_t i = 0; i < node->neighbors.count; i++) {
+        if (adaptx_addr_is_valid(node->nb_addr_lens[i])) {
+            uint64_t nid = node->neighbors.entries[i].node_id_lo
+                         ? node->neighbors.entries[i].node_id_lo
+                         : node->neighbors.entries[i].holo_id.lo;
+            (void)adaptx_lookup_add_candidate(&node->active_lookup,
+                                              node->neighbors.entries[i].holo_id,
+                                              nid, node->nb_addrs[i], node->nb_addr_lens[i]);
+        }
+    }
+    uint8_t qidx[ADAPTX_LOOKUP_ALPHA];
+    uint8_t qn = adaptx_lookup_next_queries(&node->active_lookup, ADAPTX_LOOKUP_ALPHA, qidx);
+    uint8_t sent = 0;
+    for (uint8_t k = 0; k < qn; k++) {
+        const adaptx_lookup_entry_t* e = &node->active_lookup.entries[qidx[k]];
+        uint8_t qb[48];
+        int32_t ql = adaptx_wire_write_find_node_req(qb, sizeof(qb),
+                                                     truncate_id(node->node_id), target_holo);
+        if (ql > 0) {
+            qb[1] |= ADAPTX_PKT_FLAG_COMPACT;
+            if (outbox_push(node, e->addr, e->addr_len, qb, (uint16_t)ql)) sent++;
+        }
+    }
+    return (int32_t)sent;
+}
+
+uint8_t adaptx_node_lookup_status(const adaptx_node_t* node,
+                                  adaptx_holo_t* out_best_holo,
+                                  uint8_t* out_done) {
+    if (!node || !node->active_lookup_on) {
+        if (out_done) *out_done = 1;
+        return 0;
+    }
+    int32_t best = adaptx_lookup_best(&node->active_lookup);
+    if (out_best_holo && best >= 0) {
+        *out_best_holo = node->active_lookup.entries[best].holo_id;
+    }
+    if (out_done) *out_done = adaptx_lookup_is_done(&node->active_lookup);
+    return node->active_lookup.count;
+}

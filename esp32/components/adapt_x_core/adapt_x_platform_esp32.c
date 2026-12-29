@@ -18,6 +18,7 @@
  */
 
 #include "adapt_x.h"
+#include "esp_random.h"
 #include "mbedtls/chachapoly.h"
 #include "mbedtls/chacha20.h"
 #include "mbedtls/poly1305.h"
@@ -135,13 +136,21 @@ static int32_t esp32_crypto_decrypt(const uint8_t* key,
  * Pass result to adaptx_node_set_platform().
  * ═══════════════════════════════════════════════════════════════ */
 
+static int32_t esp32_random_bytes(uint8_t* out, uint16_t len, void* ctx) {
+    (void)ctx;
+    if (!out || len == 0) return -1;
+    esp_fill_random(out, (size_t)len);
+    return (int32_t)len;
+}
+
 adaptx_platform_t adaptx_esp32_platform(void) {
     adaptx_platform_t p;
     memset(&p, 0, sizeof(p));
 
-    /* Hardware crypto via mbedTLS ChaCha20-Poly1305 */
+    /* Hardware crypto via mbedTLS ChaCha20-Poly1305 + TRNG */
     p.crypto_encrypt = esp32_crypto_encrypt;
     p.crypto_decrypt = esp32_crypto_decrypt;
+    p.random_bytes   = esp32_random_bytes;
 
     /* on_tx, on_stun_tx: set by application after getting UDP socket */
     /* p.on_tx       = your_udp_send_fn;   */

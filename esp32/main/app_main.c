@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/select.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <errno.h>
@@ -40,8 +41,40 @@
 #include "esp_netif.h"
 #include "esp_mac.h"
 #include "nvs_flash.h"
+#include "nvs.h"
 
 #include "adapt_x.h"
+
+/* v9 NVS Fast Rejoin persistence (saves top 8 relay/gateway peers across reboot) */
+#define ADAPTX_NVS_NS       "adaptx"
+#define ADAPTX_NVS_KEY_FR   "rejoin_v1"
+#define ADAPTX_NVS_SAVE_MS  60000
+
+static void nvs_load_rejoin(adaptx_node_t* node, uint32_t now_ms) {
+    nvs_handle_t h;
+    if (nvs_open(ADAPTX_NVS_NS, NVS_READONLY, &h) != ESP_OK) return;
+    uint8_t blob[256];
+    size_t len = sizeof(blob);
+    if (nvs_get_blob(h, ADAPTX_NVS_KEY_FR, blob, &len) == ESP_OK && len > 6) {
+        int32_t n = adaptx_node_restore_rejoin(node, blob, (uint16_t)len, now_ms);
+        if (n > 0) {
+            ESP_LOGI("ADAPTX", "Fast Rejoin: loaded %ld saved peers from NVS", (long)n);
+        }
+    }
+    nvs_close(h);
+}
+
+static void nvs_save_rejoin(const adaptx_node_t* node) {
+    uint8_t blob[256];
+    int32_t len = adaptx_node_snapshot_rejoin(node, blob, sizeof(blob));
+    if (len <= 6) return;
+    nvs_handle_t h;
+    if (nvs_open(ADAPTX_NVS_NS, NVS_READWRITE, &h) != ESP_OK) return;
+    if (nvs_set_blob(h, ADAPTX_NVS_KEY_FR, blob, (size_t)len) == ESP_OK) {
+        (void)nvs_commit(h);
+    }
+    nvs_close(h);
+}
 #include "adaptx_tracker.h"
 #include "freertos/queue.h"
 
@@ -201,24 +234,95 @@ static uint64_t get_node_id(void) {
 }
 
 /* ═══════════════════════════════════════════
- * Address helpers: sockaddr ↔ 6-byte packed addr
- *   [IP4(4)] [Port_BE(2)] = 6 bytes
+ * v12 Dual-stack address helpers: sockaddr_storage ↔ 6B/18B packed addr
+ *   IPv4: [IP4(4)] [Port_BE(2)]  = 6 bytes
+ *   IPv6: [IP6(16)] [Port_BE(2)] = 18 bytes (::ffff:a.b.c.d normalized to 6B)
  * ═══════════════════════════════════════════ */
 
-static void sockaddr_to_packed(const struct sockaddr_in* sa, uint8_t* out) {
-    uint32_t ip = sa->sin_addr.s_addr; /* already network byte order */
-    memcpy(out, &ip, 4);
-    uint16_t port = ntohs(sa->sin_port);
-    out[4] = (uint8_t)(port >> 8);
-    out[5] = (uint8_t)(port & 0xFF);
+static uint8_t sockaddr_to_packed(const struct sockaddr_storage* ss, uint8_t* out) {
+    if (ss->ss_family == AF_INET) {
+        const struct sockaddr_in* sa = (const struct sockaddr_in*)ss;
+        memcpy(out, &sa->sin_addr.s_addr, 4);
+        uint16_t port = ntohs(sa->sin_port);
+        out[4] = (uint8_t)(port >> 8);
+        out[5] = (uint8_t)(port & 0xFF);
+        return 6;
+    }
+#if LWIP_IPV6 || defined(ADAPTX_ENABLE_IPV6)
+    if (ss->ss_family == AF_INET6) {
+        const struct sockaddr_in6* sa6 = (const struct sockaddr_in6*)ss;
+        const uint8_t* ip6 = (const uint8_t*)&sa6->sin6_addr;
+        uint16_t port = ntohs(sa6->sin6_port);
+        /* Normalize IPv4-mapped IPv6 (::ffff:a.b.c.d) -> canonical 6B IPv4 */
+        if (IN6_IS_ADDR_V4MAPPED(&sa6->sin6_addr)) {
+            memcpy(out, ip6 + 12, 4);
+            out[4] = (uint8_t)(port >> 8);
+            out[5] = (uint8_t)(port & 0xFF);
+            return 6;
+        }
+        memcpy(out, ip6, 16);
+        out[16] = (uint8_t)(port >> 8);
+        out[17] = (uint8_t)(port & 0xFF);
+        return 18;
+    }
+#endif
+    return 0;
 }
 
-static void packed_to_sockaddr(const uint8_t* packed, struct sockaddr_in* sa) {
-    memset(sa, 0, sizeof(*sa));
-    sa->sin_family = AF_INET;
-    memcpy(&sa->sin_addr.s_addr, packed, 4);
-    uint16_t port = ((uint16_t)packed[4] << 8) | packed[5];
-    sa->sin_port = htons(port);
+static socklen_t packed_to_sockaddr(const uint8_t* packed, uint8_t packed_len,
+                                    bool sock_is_v6, struct sockaddr_storage* ss) {
+    memset(ss, 0, sizeof(*ss));
+#if LWIP_IPV6 || defined(ADAPTX_ENABLE_IPV6)
+    if (packed_len == 18 && sock_is_v6) {
+        struct sockaddr_in6* sa6 = (struct sockaddr_in6*)ss;
+        sa6->sin6_family = AF_INET6;
+        memcpy(&sa6->sin6_addr, packed, 16);
+        uint16_t port = ((uint16_t)packed[16] << 8) | packed[17];
+        sa6->sin6_port = htons(port);
+        return sizeof(*sa6);
+    }
+    if (packed_len == 6 && sock_is_v6) {
+        struct sockaddr_in6* sa6 = (struct sockaddr_in6*)ss;
+        sa6->sin6_family = AF_INET6;
+        uint8_t* ip6 = (uint8_t*)&sa6->sin6_addr;
+        ip6[10] = 0xFF; ip6[11] = 0xFF;
+        memcpy(ip6 + 12, packed, 4);
+        uint16_t port = ((uint16_t)packed[4] << 8) | packed[5];
+        sa6->sin6_port = htons(port);
+        return sizeof(*sa6);
+    }
+#endif
+    if (packed_len == 6) {
+        struct sockaddr_in* sa = (struct sockaddr_in*)ss;
+        sa->sin_family = AF_INET;
+        memcpy(&sa->sin_addr.s_addr, packed, 4);
+        uint16_t port = ((uint16_t)packed[4] << 8) | packed[5];
+        sa->sin_port = htons(port);
+        return sizeof(*sa);
+    }
+    return 0;
+}
+
+static bool parse_ip_literal(const char* ip_str, uint16_t port, uint8_t* out, uint8_t* out_len) {
+    struct in_addr a4;
+    if (inet_pton(AF_INET, ip_str, &a4) == 1) {
+        memcpy(out, &a4, 4);
+        out[4] = (uint8_t)(port >> 8);
+        out[5] = (uint8_t)(port & 0xFF);
+        *out_len = 6;
+        return true;
+    }
+#if LWIP_IPV6 || defined(ADAPTX_ENABLE_IPV6)
+    struct in6_addr a6;
+    if (inet_pton(AF_INET6, ip_str, &a6) == 1) {
+        memcpy(out, &a6, 16);
+        out[16] = (uint8_t)(port >> 8);
+        out[17] = (uint8_t)(port & 0xFF);
+        *out_len = 18;
+        return true;
+    }
+#endif
+    return false;
 }
 
 static bool is_stun_packet(const uint8_t* data, int len) {
@@ -228,16 +332,19 @@ static bool is_stun_packet(const uint8_t* data, int len) {
            data[6] == 0xA4 && data[7] == 0x42;
 }
 
-/* Deduplicate multicast beacons: adaptx_add_seed() only appends. */
-static void add_seed_once(adaptx_node_t* node, const uint8_t* packed,
-                          uint8_t known[ADAPTX_MAX_SEEDS][6], uint8_t* known_count) {
+/* Deduplicate multicast/seed entries across IPv4 (6B) and IPv6 (18B). */
+static void add_seed_once(adaptx_node_t* node, const uint8_t* packed, uint8_t packed_len,
+                          uint8_t known[ADAPTX_MAX_SEEDS][ADAPTX_ADDR_SIZE],
+                          uint8_t known_lens[ADAPTX_MAX_SEEDS], uint8_t* known_count) {
     for (uint8_t i = 0; i < *known_count; i++) {
-        if (memcmp(known[i], packed, 6) == 0) return;
+        if (known_lens[i] == packed_len && memcmp(known[i], packed, packed_len) == 0) return;
     }
-    if (*known_count >= ADAPTX_MAX_SEEDS) return;
-    memcpy(known[*known_count], packed, 6);
+    if (*known_count >= ADAPTX_MAX_SEEDS || packed_len > ADAPTX_ADDR_SIZE) return;
+    memset(known[*known_count], 0, ADAPTX_ADDR_SIZE);
+    memcpy(known[*known_count], packed, packed_len);
+    known_lens[*known_count] = packed_len;
     (*known_count)++;
-    adaptx_add_seed(node, packed, 6);
+    adaptx_add_seed(node, packed, packed_len);
 }
 
 #if CONFIG_ADAPTX_LAN_DISCOVERY
@@ -315,49 +422,64 @@ static void adaptx_task(void* pvParameters) {
 
     ESP_LOGI(TAG, "Node created: id=0x%016llx", (unsigned long long)node_id);
 
-    uint8_t known_seed_addrs[ADAPTX_MAX_SEEDS][6] = {{0}};
+    uint8_t known_seed_addrs[ADAPTX_MAX_SEEDS][ADAPTX_ADDR_SIZE] = {{0}};
+    uint8_t known_seed_lens[ADAPTX_MAX_SEEDS] = {0};
     uint8_t known_seed_count = 0;
 
-    /* Add seed if configured */
+    /* Add seed if configured (IPv4 or IPv6 literal) */
     const char* seed_ip = CONFIG_ADAPTX_SEED_IP;
     if (seed_ip[0] != '\0') {
-        struct sockaddr_in seed_addr;
-        memset(&seed_addr, 0, sizeof(seed_addr));
-        seed_addr.sin_family = AF_INET;
-        seed_addr.sin_port = htons(CONFIG_ADAPTX_SEED_PORT);
-        if (inet_aton(seed_ip, &seed_addr.sin_addr) == 0) {
-            ESP_LOGE(TAG, "Invalid seed IPv4 address: %s", seed_ip);
+        uint8_t packed[ADAPTX_ADDR_SIZE];
+        uint8_t packed_len = 0;
+        if (!parse_ip_literal(seed_ip, CONFIG_ADAPTX_SEED_PORT, packed, &packed_len)) {
+            ESP_LOGE(TAG, "Invalid seed IP address: %s", seed_ip);
             vTaskDelete(NULL);
             return;
         }
-
-        uint8_t packed[6];
-        sockaddr_to_packed(&seed_addr, packed);
-        add_seed_once(node, packed, known_seed_addrs, &known_seed_count);
-        ESP_LOGI(TAG, "Seed: %s:%d", seed_ip, CONFIG_ADAPTX_SEED_PORT);
+        add_seed_once(node, packed, packed_len, known_seed_addrs, known_seed_lens, &known_seed_count);
+        ESP_LOGI(TAG, "Seed (%s): %s:%d", packed_len == 18 ? "IPv6" : "IPv4", seed_ip, CONFIG_ADAPTX_SEED_PORT);
     } else {
         ESP_LOGI(TAG, "No seed configured — this node IS the seed");
     }
 
-    /* Create UDP socket */
-    int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (sock < 0) {
-        ESP_LOGE(TAG, "Failed to create socket: %d", errno);
-        vTaskDelete(NULL);
-        return;
+    /* Create dual-stack UDP socket (AF_INET6 + IPV6_V6ONLY=0), fallback to AF_INET */
+    bool sock_is_v6 = false;
+    int sock = -1;
+#if LWIP_IPV6 || defined(ADAPTX_ENABLE_IPV6)
+    sock = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
+    if (sock >= 0) {
+        int v6only = 0;
+        (void)setsockopt(sock, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
+        struct sockaddr_in6 bind6 = {0};
+        bind6.sin6_family = AF_INET6;
+        bind6.sin6_addr = in6addr_any;
+        bind6.sin6_port = htons(CONFIG_ADAPTX_UDP_PORT);
+        if (bind(sock, (struct sockaddr*)&bind6, sizeof(bind6)) == 0) {
+            sock_is_v6 = true;
+        } else {
+            close(sock);
+            sock = -1;
+        }
     }
-
-    /* Bind to port */
-    struct sockaddr_in bind_addr = {
-        .sin_family = AF_INET,
-        .sin_addr.s_addr = INADDR_ANY,
-        .sin_port = htons(CONFIG_ADAPTX_UDP_PORT),
-    };
-    if (bind(sock, (struct sockaddr*)&bind_addr, sizeof(bind_addr)) < 0) {
-        ESP_LOGE(TAG, "Failed to bind socket: %d", errno);
-        close(sock);
-        vTaskDelete(NULL);
-        return;
+#endif
+    if (sock < 0) {
+        sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (sock < 0) {
+            ESP_LOGE(TAG, "Failed to create socket: %d", errno);
+            vTaskDelete(NULL);
+            return;
+        }
+        struct sockaddr_in bind_addr = {
+            .sin_family = AF_INET,
+            .sin_addr.s_addr = INADDR_ANY,
+            .sin_port = htons(CONFIG_ADAPTX_UDP_PORT),
+        };
+        if (bind(sock, (struct sockaddr*)&bind_addr, sizeof(bind_addr)) < 0) {
+            ESP_LOGE(TAG, "Failed to bind socket: %d", errno);
+            close(sock);
+            vTaskDelete(NULL);
+            return;
+        }
     }
 
     /* Set non-blocking */
@@ -371,17 +493,21 @@ static void adaptx_task(void* pvParameters) {
 
     ESP_LOGI(TAG, "UDP socket bound to port %d", CONFIG_ADAPTX_UDP_PORT);
 
+    /* v9: Attempt NVS Fast Rejoin before STUN/HTTPS tracker bootstrap */
+    uint32_t last_nvs_save_ms = (uint32_t)(esp_timer_get_time() / 1000);
+    nvs_load_rejoin(node, last_nvs_save_ms);
+
     /* STUN is sent and received on this exact AdaptX UDP socket. The mapped
      * endpoint below is the only endpoint ever published to the tracker. */
-    struct sockaddr_in stun_addr = {0};
-    stun_addr.sin_family = AF_INET;
-    stun_addr.sin_port = htons(CONFIG_ADAPTX_STUN_SERVER_PORT);
-    if (inet_aton(CONFIG_ADAPTX_STUN_SERVER_IP, &stun_addr.sin_addr) == 0) {
-        ESP_LOGE(TAG, "Invalid STUN IPv4 address: %s", CONFIG_ADAPTX_STUN_SERVER_IP);
+    struct sockaddr_storage stun_addr;
+    socklen_t stun_addr_len = 0;
+    uint8_t packed_stun[ADAPTX_ADDR_SIZE];
+    uint8_t packed_stun_len = 0;
+    if (!parse_ip_literal(CONFIG_ADAPTX_STUN_SERVER_IP, CONFIG_ADAPTX_STUN_SERVER_PORT, packed_stun, &packed_stun_len)) {
+        ESP_LOGE(TAG, "Invalid STUN address: %s", CONFIG_ADAPTX_STUN_SERVER_IP);
     } else {
-        uint8_t packed_stun[6];
-        sockaddr_to_packed(&stun_addr, packed_stun);
-        int32_t stun_result = adaptx_ice_set_stun_server(node, packed_stun, 6);
+        stun_addr_len = packed_to_sockaddr(packed_stun, packed_stun_len, sock_is_v6, &stun_addr);
+        int32_t stun_result = adaptx_ice_set_stun_server(node, packed_stun, packed_stun_len);
         (void)adaptx_ice_enable(node, 1);
         if (stun_result > 0)
             ESP_LOGI(TAG, "STUN enabled: %s:%d (same UDP socket as P2P)",
@@ -417,8 +543,8 @@ static void adaptx_task(void* pvParameters) {
     }
 #endif
 
-    /* Buffers */
-    uint8_t rx_buf[256];
+    /* Buffers (v12: match ADAPTX_MAX_PACKET=512B MTU) */
+    uint8_t rx_buf[ADAPTX_MAX_PACKET];
     adaptx_outgoing_t out_pkt;
     adaptx_stats_t stats;
     uint32_t last_stats_ms = 0;
@@ -429,8 +555,8 @@ static void adaptx_task(void* pvParameters) {
     while (1) {
         uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000);
 
-        /* 1. Receive incoming UDP packets */
-        struct sockaddr_in from_addr;
+        /* 1. Receive incoming UDP packets (dual-stack IPv4/IPv6) */
+        struct sockaddr_storage from_addr;
         socklen_t from_len = sizeof(from_addr);
         int rx_len = recvfrom(sock, rx_buf, sizeof(rx_buf), 0,
                                (struct sockaddr*)&from_addr, &from_len);
@@ -438,18 +564,24 @@ static void adaptx_task(void* pvParameters) {
         if (rx_len >= 20 && is_stun_packet(rx_buf, rx_len)) {
             int32_t stun_ok = adaptx_ice_on_packet(node, rx_buf, (uint16_t)rx_len, now_ms);
             if (stun_ok > 0) {
-                uint8_t mapped[6];
-                if (adaptx_ice_get_srflx(node, mapped, sizeof(mapped)) == 6) {
-                    ESP_LOGI(TAG, "STUN mapped endpoint: %u.%u.%u.%u:%u",
+                uint8_t mapped[ADAPTX_ADDR_SIZE];
+                int32_t mlen = adaptx_ice_get_srflx(node, mapped, sizeof(mapped));
+                if (mlen == 6) {
+                    ESP_LOGI(TAG, "STUN mapped IPv4: %u.%u.%u.%u:%u",
                              mapped[0], mapped[1], mapped[2], mapped[3],
                              ((unsigned)mapped[4] << 8) | mapped[5]);
+                } else if (mlen == 18) {
+                    ESP_LOGI(TAG, "STUN mapped IPv6 endpoint (port %u)",
+                             ((unsigned)mapped[16] << 8) | mapped[17]);
                 }
             }
         } else if (rx_len >= 12) {
-            uint8_t packed_from[6];
-            sockaddr_to_packed(&from_addr, packed_from);
-            adaptx_on_receive(node, rx_buf, (uint16_t)rx_len,
-                               packed_from, 6, now_ms);
+            uint8_t packed_from[ADAPTX_ADDR_SIZE];
+            uint8_t packed_from_len = sockaddr_to_packed(&from_addr, packed_from);
+            if (packed_from_len > 0) {
+                adaptx_on_receive(node, rx_buf, (uint16_t)rx_len,
+                                   packed_from, packed_from_len, now_ms);
+            }
         }
 
 #if CONFIG_ADAPTX_TRACKER_ENABLE
@@ -469,7 +601,7 @@ static void adaptx_task(void* pvParameters) {
             uint8_t tracker_peer[6];
             while (xQueueReceive(tracker_peer_queue, tracker_peer, 0) == pdTRUE) {
                 uint8_t before = known_seed_count;
-                add_seed_once(node, tracker_peer, known_seed_addrs, &known_seed_count);
+                add_seed_once(node, tracker_peer, 6, known_seed_addrs, known_seed_lens, &known_seed_count);
                 if (known_seed_count != before) {
                     ESP_LOGI(TAG, "Tracker peer: %u.%u.%u.%u:%u",
                              tracker_peer[0], tracker_peer[1],
@@ -503,7 +635,7 @@ static void adaptx_task(void* pvParameters) {
                 local_addr[5] = (uint8_t)CONFIG_ADAPTX_UDP_PORT;
                 if (memcmp(peer_addr, local_addr, 6) == 0) continue;
                 uint8_t before = known_seed_count;
-                add_seed_once(node, peer_addr, known_seed_addrs, &known_seed_count);
+                add_seed_once(node, peer_addr, 6, known_seed_addrs, known_seed_lens, &known_seed_count);
                 if (known_seed_count != before) {
                     ESP_LOGI(TAG, "LAN peer discovered: %u.%u.%u.%u:%u",
                              peer_addr[0], peer_addr[1], peer_addr[2], peer_addr[3], peer_port);
@@ -540,18 +672,19 @@ static void adaptx_task(void* pvParameters) {
             node, now_ms, stun_request, sizeof(stun_request));
         if (stun_request_len > 0) {
             int sent = sendto(sock, stun_request, (size_t)stun_request_len, 0,
-                              (struct sockaddr*)&stun_addr, sizeof(stun_addr));
+                              (struct sockaddr*)&stun_addr, stun_addr_len);
             if (sent != stun_request_len && errno != EAGAIN && errno != EWOULDBLOCK)
                 ESP_LOGW(TAG, "STUN keepalive send failed: %d", errno);
         }
 
-        /* 3. Poll outgoing → send via UDP */
+        /* 3. Poll outgoing → send via UDP (dual-stack IPv4/IPv6) */
         while (adaptx_poll_outgoing(node, &out_pkt)) {
-            struct sockaddr_in dest_addr;
-            packed_to_sockaddr(out_pkt.addr, &dest_addr);
+            struct sockaddr_storage dest_addr;
+            socklen_t dest_len = packed_to_sockaddr(out_pkt.addr, out_pkt.addr_len, sock_is_v6, &dest_addr);
+            if (dest_len == 0) continue;
 
             int sent = sendto(sock, out_pkt.data, out_pkt.data_len, 0,
-                              (struct sockaddr*)&dest_addr, sizeof(dest_addr));
+                              (struct sockaddr*)&dest_addr, dest_len);
             if (sent < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
                 ESP_LOGW(TAG, "UDP send failed: %d", errno);
             }
@@ -584,8 +717,36 @@ static void adaptx_task(void* pvParameters) {
                      (unsigned long)(stats.routes_success + stats.routes_failed));
         }
 
-        /* Sleep 10ms — ~100 ticks/sec */
-        vTaskDelay(pdMS_TO_TICKS(10));
+        /* v9: Periodically persist top direct/relay peers for <200ms Fast Rejoin */
+        if (now_ms - last_nvs_save_ms >= ADAPTX_NVS_SAVE_MS) {
+            adaptx_get_stats(node, &stats);
+            if (stats.neighbor_count >= 2) {
+                last_nvs_save_ms = now_ms;
+                nvs_save_rejoin(node);
+            }
+            /* v9b: skip ~45KB TLS tracker announces when already well-connected */
+            if (tracker_started) {
+                adaptx_tracker_set_paused(stats.neighbor_count >= 4);
+            }
+        }
+
+        /* v9: Event-driven select() instead of 10ms busy loop — enables Wi-Fi Modem Sleep */
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(sock, &rfds);
+        int max_fd = sock;
+#if CONFIG_ADAPTX_LAN_DISCOVERY
+        if (lan_sock >= 0) {
+            FD_SET(lan_sock, &rfds);
+            if (lan_sock > max_fd) max_fd = lan_sock;
+        }
+#endif
+        adaptx_get_stats(node, &stats);
+        struct timeval tv = {
+            .tv_sec = 0,
+            .tv_usec = (stats.state == ADAPTX_STATE_ONLINE && stats.neighbor_count >= 2) ? 150000 : 25000
+        };
+        (void)select(max_fd + 1, &rfds, NULL, NULL, &tv);
     }
 }
 
@@ -611,6 +772,9 @@ void app_main(void) {
         ESP_LOGE(TAG, "WiFi failed — halting");
         return;
     }
+
+    /* v9: Allow Wi-Fi Modem Sleep between select() wakeups to cut ESP32 idle power */
+    (void)esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
 
     /* Start ADAPT-X task (8KB stack) */
     BaseType_t task_result = xTaskCreate(adaptx_task, "adaptx", 8192, NULL, 5, NULL);
