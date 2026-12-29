@@ -782,7 +782,7 @@ public class NodeOrchestratorTests : IDisposable
         Assert.Equal(1, hasPacket);
 
         // Verify it's a PONG at the profile-dependent data offset.
-        byte[] msgType = _core.ReadBytes(outPtr + 6, 1);
+        byte[] msgType = _core.ReadBytes(outPtr + addrSize, 1);
         Assert.Equal(0x02, msgType[0]); // PONG
 
         _core.NodeDestroy(nodePtr);
