@@ -108,7 +108,7 @@ jobs:
     name: "${{ matrix.target }} ESP-IDF firmware build"
     runs-on: ubuntu-latest
     container:
-      image: espressif/idf:v5.4.1
+      image: espressif/idf:v5.4.4
     timeout-minutes: 30
     strategy:
       fail-fast: false
