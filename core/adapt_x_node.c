@@ -2871,6 +2871,9 @@ static void node_nb_remove(adaptx_node_t* node, uint8_t idx) {
     memset(node->nb_addrs[node->neighbors.count], 0, ADAPTX_ADDR_SIZE);
     node->nb_addr_lens[node->neighbors.count] = 0;
     node->nb_blooms[node->neighbors.count] = (adaptx_bloom_t){0};
+    /* Removal changes the neighbor set; discard bits belonging only to the
+     * removed peer so Bloom-based referral filtering cannot retain ghosts. */
+    adaptx_nb_rebuild_bloom(&node->neighbors);
 }
 
 /* ═══════════════════════════════════════════
