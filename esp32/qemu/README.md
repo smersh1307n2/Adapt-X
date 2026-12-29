@@ -124,3 +124,28 @@ QEMU test-firmware memory usage from `idf.py size`:
 
 The successful relay response came from Beacon NodeID \`4200000000000000\` and carried
 the same timestamp as the guest's PING.
+
+
+## Automated QEMU regression tests
+
+GitHub Actions workflow `.github/workflows/esp32-qemu.yml` builds and boots the
+ESP-IDF firmware in Espressif's QEMU for both `esp32` (Xtensa) and `esp32c3`
+(RISC-V), on changes to `core/**` or `esp32/qemu/**`.
+
+The CI build sets `ADAPTX_QEMU_OFFLINE_ONLY=ON`. This intentionally skips the live
+Beacon dependency, while still running the firmware's deterministic tests under QEMU.
+The regular manual run remains unchanged and continues to exercise OpenETH, DHCP, DNS,
+SNTP, verified HTTPS and the deployed Beacon relay.
+
+The ESP32-profile regression in the QEMU firmware checks:
+
+- the actual ESP32 capacities (12 neighbor entries, 8 control-outbox slots, 128-bit Bloom);
+- middle-entry removal and neighbor-array compaction at the table level;
+- re-adding a removed peer and insertion into a full table (eviction);
+- Bloom reconstruction after removal/eviction;
+- expiry of stale entries and clearing the Bloom filter.
+
+Each QEMU target uploads its UART log as a workflow artifact. These tests validate
+firmware execution and core behavior under the emulated CPU/peripheral model. They do
+not emulate ESP32 Wi-Fi radio behavior and are not substitutes for physical-board tests
+of Wi-Fi, NAT traversal, multicast or real-world timing.
