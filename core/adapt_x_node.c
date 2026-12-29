@@ -144,6 +144,13 @@ struct adaptx_node {
     adaptx_nat_classify_t       nat_classify;
     adaptx_zc_fast_rejoin_t     zc_fast_rejoin;
 
+    /* v10: Direct Shortcut Cache (264B), Rate-Limiter (64B) & Anti-Sybil counters */
+    adaptx_shortcut_cache_t     shortcuts;
+    adaptx_find_rl_t            find_rl;
+    uint32_t                    sybil_drops;
+    uint32_t                    rl_drops;
+    uint32_t                    cookie_secret;
+
     /* Socket layer — dual mode: static pool OR dynamic via platform allocator.
      * When platform.mem_alloc is set: sock_active/sock_free are linked lists
      * of dynamically allocated adaptx_sock_entry_t (unlimited).
@@ -1232,6 +1239,13 @@ static void handle_pong(adaptx_node_t* node, const uint8_t* data, uint16_t len,
     /* v9: feed fast-rejoin tracker on every PONG while active */
     if (node->zc_fast_rejoin.active) {
         adaptx_zc_fast_rejoin_on_pong(&node->zc_fast_rejoin, holo_id);
+    }
+
+    /* v10: record verified direct peer endpoint in 8-slot Shortcut Cache (1-hop fast path) */
+    if (from_addr && addr_len == 6) {
+        uint16_t rtt_val = 0;
+        if (idx >= 0) rtt_val = node->neighbors.entries[idx].rtt_ema;
+        adaptx_shortcut_put(&node->shortcuts, holo_id, from_addr, rtt_val, uptime_sec(node, now_ms));
     }
 
     /* Try anchor selection + HoloID recomputation */
@@ -2516,11 +2530,18 @@ void adaptx_on_receive(adaptx_node_t* node,
              * If packet has VNET flag, also include VNET member info. */
             adaptx_packet_header_t hdr;
             if (adaptx_wire_read_header(data, len, &hdr) < 0) break;
+            /* v10: Zero-heap per-IPv4 rate-limit cuts UDP amplification attacks on ESP32 */
+            if (from_addr && addr_len >= 4 &&
+                !adaptx_rate_limit_check(&node->find_rl, from_addr, now_ms)) {
+                node->rl_drops++;
+                break;
+            }
 
             adaptx_holo_t target_holo;
             uint32_t vnet_id = 0;
             adaptx_holo_t sender_holo = {0, 0};
 
+            uint8_t want_compact = (hdr.flags & ADAPTX_PKT_FLAG_COMPACT) ? 1u : 0u;
             if (hdr.flags & ADAPTX_PKT_FLAG_VNET) {
                 if (adaptx_wire_read_find_node_req_vnet(data, len,
                         &target_holo, &vnet_id, &sender_holo) < 0) break;
@@ -2533,7 +2554,7 @@ void adaptx_on_receive(adaptx_node_t* node,
             uint8_t resp_buf[ADAPTX_MAX_PACKET];
             uint8_t max_entries = (hdr.flags & ADAPTX_PKT_FLAG_VNET)
                                   ? (uint8_t)((ADAPTX_MAX_PACKET - ADAPTX_HEADER_SIZE - 16 - 4 - 1) / ADAPTX_NEIGHBOR_WIRE_SIZE_CFG)
-                                  : (uint8_t)ADAPTX_FIND_NODE_MAX_EXT;
+                                  : (want_compact ? 12u : (uint8_t)ADAPTX_FIND_NODE_MAX_EXT);
             if (max_entries > ADAPTX_MAX_NEIGHBORS) max_entries = ADAPTX_MAX_NEIGHBORS;
             uint8_t closest_idx[ADAPTX_MAX_NEIGHBORS];
             uint8_t send_count = adaptx_nb_select_closest(&node->neighbors, target_holo,
@@ -2674,6 +2695,23 @@ void adaptx_on_receive(adaptx_node_t* node,
                     truncate_id(node->node_id),
                     target_holo, vnet_id,
                     tmp, send_count);
+            } else if (want_compact) {
+                /* v10: 24B/peer compact FIND_NODE_RSP (12 peers = 309B, -37% Wi-Fi airtime) */
+                adaptx_compact_peer_t cpeers[12];
+                uint8_t cn = 0;
+                for (uint8_t i = 0; i < send_count && cn < 12; i++) {
+                    if (tmp_addr_lens[i] < 6) continue;
+                    cpeers[cn].holo_id = tmp[i].holo_id;
+                    memcpy(cpeers[cn].addr, tmp_addrs[i], 6);
+                    cpeers[cn].flags = tmp[i].flags;
+                    uint16_t rq = (uint16_t)(tmp[i].rtt_ema / 4u);
+                    cpeers[cn].rtt_q = (uint8_t)(rq > 255u ? 255u : rq);
+                    cn++;
+                }
+                rsp_len = adaptx_wire_write_find_node_rsp_compact(
+                    resp_buf, sizeof(resp_buf),
+                    truncate_id(node->node_id),
+                    cpeers, cn);
             } else {
                 /* v9: embed real IPv4:port endpoints in FIND_NODE_RSP */
                 rsp_len = adaptx_wire_write_find_node_rsp_addrs(
@@ -2730,6 +2768,22 @@ void adaptx_on_receive(adaptx_node_t* node,
                 rc = adaptx_wire_read_find_node_rsp_vnet(data, len,
                         &target_holo, &vnet_id,
                         found, ADAPTX_MAX_NEIGHBORS, &found_count);
+            } else if (hdr.flags & ADAPTX_PKT_FLAG_COMPACT) {
+                adaptx_compact_peer_t cpeers[ADAPTX_MAX_NEIGHBORS];
+                uint64_t sid = 0;
+                rc = adaptx_wire_read_find_node_rsp_compact(data, len, &sid, cpeers, ADAPTX_MAX_NEIGHBORS);
+                if (rc >= 0) {
+                    found_count = (uint8_t)rc;
+                    memset(&target_holo, 0, sizeof(target_holo));
+                    for (uint8_t i = 0; i < found_count; i++) {
+                        memset(&found[i], 0, sizeof(found[i]));
+                        found[i].holo_id = cpeers[i].holo_id;
+                        found[i].rtt_ema = (uint16_t)((uint16_t)cpeers[i].rtt_q * 4u);
+                        found[i].flags = cpeers[i].flags;
+                        memcpy(found_addrs[i], cpeers[i].addr, 6);
+                        found_addr_lens[i] = 6;
+                    }
+                }
             } else if (hdr.flags & ADAPTX_PKT_FLAG_WITH_ADDRS) {
                 rc = adaptx_wire_read_find_node_rsp_addrs(data, len,
                         &target_holo,
@@ -2771,6 +2825,10 @@ void adaptx_on_receive(adaptx_node_t* node,
                     node->nb_addr_lens[idx] = ADAPTX_ADDR_SIZE;
                 }
                 if (idx < 0) {
+                    /* v10: Anti-Sybil public /24 subnet cap (RFC1918 LAN exempt) */
+                    if (has_real_ep && !adaptx_node_check_subnet24(node, found_addrs[i], found_addr_lens[i])) {
+                        continue;
+                    }
                     idx = node_nb_add(node,
                               found[i].holo_id,
                               found[i].node_id_lo,
@@ -4493,3 +4551,39 @@ int32_t adaptx_node_restore_rejoin(adaptx_node_t* node,
 #include "adapt_x_crypto.c"
 #include "adapt_x_node_bootstrap.c"
 #include "adapt_x_socket.c"
+
+/* ── v10: Public /24 anti-Sybil guard (RFC1918 LAN exempt so home ESP32s coexist) ── */
+uint8_t adaptx_node_check_subnet24(adaptx_node_t* node, const uint8_t* addr, uint8_t addr_len) {
+    if (!node || !addr || addr_len < 4) return 1;
+    if (adaptx_ip4_is_lan(addr)) return 1;
+    uint8_t same = 0;
+    for (uint8_t i = 0; i < node->neighbors.count; i++) {
+        if (node->nb_addr_lens[i] >= 4 &&
+            node->nb_addrs[i][0] == addr[0] &&
+            node->nb_addrs[i][1] == addr[1] &&
+            node->nb_addrs[i][2] == addr[2]) {
+            same++;
+            if (same >= ADAPTX_MAX_PER_SUBNET24) {
+                node->sybil_drops++;
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+int32_t adaptx_node_shortcut_get(adaptx_node_t* node, adaptx_holo_t dst,
+                                 uint32_t now_ms, uint8_t out_addr[6]) {
+    if (!node || !out_addr) return -1;
+    return adaptx_shortcut_get(&node->shortcuts, dst, uptime_sec(node, now_ms), out_addr);
+}
+
+void adaptx_node_get_security_stats(const adaptx_node_t* node,
+                                    uint32_t* out_sybil_drops,
+                                    uint32_t* out_rl_drops,
+                                    uint32_t* out_shortcut_hits) {
+    if (!node) return;
+    if (out_sybil_drops) *out_sybil_drops = node->sybil_drops;
+    if (out_rl_drops) *out_rl_drops = node->rl_drops;
+    if (out_shortcut_hits) *out_shortcut_hits = node->shortcuts.total_hits;
+}

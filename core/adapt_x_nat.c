@@ -198,3 +198,79 @@ int32_t adaptx_zc_fast_rejoin_load(adaptx_zc_fast_rejoin_t* fr,
     fr->count = count;
     return (int32_t)count;
 }
+
+/* ═══════════════════════════════════════════════════════════
+ * v10: Anti-Sybil (/24), Rate-Limit (64B) & Stateless Cookie
+ * ═══════════════════════════════════════════════════════════ */
+uint8_t adaptx_ip4_is_lan(const uint8_t ip4[4]) {
+    if (!ip4) return 0;
+    if (ip4[0] == 10 || ip4[0] == 127) return 1;
+    if (ip4[0] == 192 && ip4[1] == 168) return 1;
+    if (ip4[0] == 172 && ip4[1] >= 16 && ip4[1] <= 31) return 1;
+    if (ip4[0] == 169 && ip4[1] == 254) return 1;
+    return 0;
+}
+
+uint8_t adaptx_rate_limit_check(adaptx_find_rl_t* rl, const uint8_t ip4[4], uint32_t now_ms) {
+    if (!rl || !ip4) return 1;
+    uint16_t now_s = (uint16_t)(now_ms / 1000u);
+    uint16_t win_s = (uint16_t)(ADAPTX_FIND_RL_WINDOW_MS / 1000u);
+    int slot = -1;
+    int oldest = 0;
+    uint16_t max_age = 0;
+
+    for (int i = 0; i < ADAPTX_FIND_RL_SLOTS; i++) {
+        adaptx_find_rl_entry_t* e = &rl->entries[i];
+        if (e->used && e->ip4[0] == ip4[0] && e->ip4[1] == ip4[1] &&
+            e->ip4[2] == ip4[2] && e->ip4[3] == ip4[3]) {
+            uint16_t age = (uint16_t)(now_s - e->window_start_s);
+            if (age >= win_s) {
+                e->window_start_s = now_s;
+                e->count = 1;
+                return 1;
+            }
+            if (e->count >= ADAPTX_FIND_RL_MAX_REQ) return 0;
+            e->count++;
+            return 1;
+        }
+        if (!e->used && slot < 0) slot = i;
+        uint16_t age = (uint16_t)(now_s - e->window_start_s);
+        if (e->used && age >= max_age) { max_age = age; oldest = i; }
+    }
+    if (slot < 0) slot = oldest;
+    adaptx_find_rl_entry_t* e = &rl->entries[slot];
+    e->ip4[0] = ip4[0]; e->ip4[1] = ip4[1]; e->ip4[2] = ip4[2]; e->ip4[3] = ip4[3];
+    e->window_start_s = now_s;
+    e->count = 1;
+    e->used = 1;
+    return 1;
+}
+
+static uint64_t ax_mix64(uint64_t x) {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
+}
+
+void adaptx_cookie_make(uint32_t secret, const uint8_t ip4[4], uint16_t port_be,
+                        uint32_t time_bucket, uint8_t out_cookie[8]) {
+    if (!ip4 || !out_cookie) return;
+    uint64_t v = ((uint64_t)secret << 32) ^ (uint64_t)time_bucket;
+    v = ax_mix64(v ^ (((uint64_t)ip4[0] << 40) | ((uint64_t)ip4[1] << 32) |
+                      ((uint64_t)ip4[2] << 24) | ((uint64_t)ip4[3] << 16) | port_be));
+    for (int i = 0; i < 8; i++) out_cookie[i] = (uint8_t)((v >> (i * 8)) & 0xFF);
+}
+
+uint8_t adaptx_cookie_verify(uint32_t secret, const uint8_t ip4[4], uint16_t port_be,
+                             uint32_t now_bucket, const uint8_t cookie[8]) {
+    if (!ip4 || !cookie) return 0;
+    for (uint32_t off = 0; off < 2; off++) {
+        uint8_t expected[8];
+        adaptx_cookie_make(secret, ip4, port_be, now_bucket - off, expected);
+        uint8_t diff = 0;
+        for (int i = 0; i < 8; i++) diff |= (uint8_t)(expected[i] ^ cookie[i]);
+        if (diff == 0) return 1;
+    }
+    return 0;
+}

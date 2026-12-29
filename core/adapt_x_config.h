@@ -116,6 +116,11 @@
 #define ADAPTX_NEIGHBOR_WIRE_SIZE_CFG 32
 #define ADAPTX_NEIGHBOR_WIRE_EXT_SIZE 38  /* 32B neighbor + 6B IPv4:port */
 #define ADAPTX_CLOSE_SLOTS              12 /* v9c: guaranteed closest-to-self neighborhood */
+/* v10: Zero-heap anti-Sybil & anti-amplification guards */
+#define ADAPTX_MAX_PER_SUBNET24         2    /* max public peers from same /24 (RFC1918 LAN exempt) */
+#define ADAPTX_FIND_RL_SLOTS            8    /* 8x8B = 64B static RAM */
+#define ADAPTX_FIND_RL_WINDOW_MS        2000 /* sliding 2-second window */
+#define ADAPTX_FIND_RL_MAX_REQ          4    /* max FIND_NODE_RSP per IPv4 per window */
 #define ADAPTX_NEIGHBOR_WIRE_COMPACT_SIZE 24 /* v9c: 16B holo + 6B IPv4:port + 1B flags + 1B rtt_q */
 #define ADAPTX_HOLOID_DRIFT_MS        60000
 #define ADAPTX_HOLOID_DRIFT_PCT       15

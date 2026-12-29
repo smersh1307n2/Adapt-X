@@ -1145,6 +1145,32 @@ int32_t adaptx_shortcut_get(adaptx_shortcut_cache_t* c, adaptx_holo_t dst,
                             uint16_t now_sec, uint8_t out_addr[6]);
 void    adaptx_shortcut_invalidate(adaptx_shortcut_cache_t* c, adaptx_holo_t dst);
 
+/* ── v10: Zero-heap anti-Sybil (/24), rate-limit (64B) & stateless cookie ── */
+typedef struct {
+    uint8_t  ip4[4];
+    uint16_t window_start_s;
+    uint8_t  count;
+    uint8_t  used;
+} adaptx_find_rl_entry_t;
+
+typedef struct {
+    adaptx_find_rl_entry_t entries[ADAPTX_FIND_RL_SLOTS];
+} adaptx_find_rl_t;
+
+uint8_t adaptx_ip4_is_lan(const uint8_t ip4[4]);
+uint8_t adaptx_rate_limit_check(adaptx_find_rl_t* rl, const uint8_t ip4[4], uint32_t now_ms);
+void    adaptx_cookie_make(uint32_t secret, const uint8_t ip4[4], uint16_t port_be,
+                           uint32_t time_bucket, uint8_t out_cookie[8]);
+uint8_t adaptx_cookie_verify(uint32_t secret, const uint8_t ip4[4], uint16_t port_be,
+                             uint32_t now_bucket, const uint8_t cookie[8]);
+uint8_t adaptx_node_check_subnet24(adaptx_node_t* node, const uint8_t* addr, uint8_t addr_len);
+int32_t adaptx_node_shortcut_get(adaptx_node_t* node, adaptx_holo_t dst,
+                                 uint32_t now_ms, uint8_t out_addr[6]);
+void    adaptx_node_get_security_stats(const adaptx_node_t* node,
+                                       uint32_t* out_sybil_drops,
+                                       uint32_t* out_rl_drops,
+                                       uint32_t* out_shortcut_hits);
+
 int32_t adaptx_lookup_best(const adaptx_lookup_t* lkp);
 uint8_t adaptx_lookup_is_done(const adaptx_lookup_t* lkp);
 
