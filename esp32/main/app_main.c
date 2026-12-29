@@ -137,6 +137,7 @@ static EventGroupHandle_t s_wifi_event_group;
 #define WIFI_FAIL_BIT      BIT1
 
 static int s_retry_num = 0;
+static esp_netif_t *s_sta_netif = NULL;
 #if CONFIG_ADAPTX_LAN_DISCOVERY
 static uint32_t s_sta_ip_addr = 0; /* network byte order */
 #endif
@@ -179,7 +180,7 @@ static esp_err_t wifi_init_sta(void) {
 
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
-    esp_netif_create_default_wifi_sta();
+    s_sta_netif = esp_netif_create_default_wifi_sta();
 
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&cfg));
@@ -517,7 +518,7 @@ static void adaptx_task(void* pvParameters) {
     }
 
 #if CONFIG_ADAPTX_TRACKER_ENABLE
-    QueueHandle_t tracker_peer_queue = xQueueCreate(ADAPTX_MAX_SEEDS, 6);
+    QueueHandle_t tracker_peer_queue = xQueueCreate(ADAPTX_MAX_SEEDS, 19);
     bool tracker_started = false;
     bool tracker_start_attempted = false;
     if (tracker_peer_queue == NULL)
@@ -586,27 +587,47 @@ static void adaptx_task(void* pvParameters) {
 
 #if CONFIG_ADAPTX_TRACKER_ENABLE
         if (tracker_peer_queue != NULL) {
-            uint8_t mapped[6];
-            if (adaptx_ice_get_srflx(node, mapped, sizeof(mapped)) == 6) {
+            uint8_t endpoint4[6], endpoint6[18];
+            uint8_t endpoint4_len = (uint8_t)adaptx_ice_get_srflx(node, endpoint4, sizeof(endpoint4));
+            if (endpoint4_len != 6) endpoint4_len = 0;
+            uint8_t endpoint6_len = 0;
+#if LWIP_IPV6 || defined(ADAPTX_ENABLE_IPV6)
+            esp_ip6_addr_t global6;
+            if (s_sta_netif && esp_netif_get_ip6_global(s_sta_netif, &global6) == ESP_OK &&
+                (((const uint8_t *)global6.addr)[0] & 0xE0) == 0x20) {
+                memcpy(endpoint6, global6.addr, 16);
+                endpoint6[16] = (uint8_t)(CONFIG_ADAPTX_UDP_PORT >> 8);
+                endpoint6[17] = (uint8_t)CONFIG_ADAPTX_UDP_PORT;
+                endpoint6_len = 18;
+            }
+#endif
+            if (endpoint4_len || endpoint6_len) {
                 if (!tracker_start_attempted) {
                     tracker_start_attempted = true;
-                    tracker_started = adaptx_tracker_start(node_id, tracker_peer_queue, mapped);
+                    tracker_started = adaptx_tracker_start(node_id, tracker_peer_queue,
+                        endpoint4_len ? endpoint4 : NULL, endpoint4_len,
+                        endpoint6_len ? endpoint6 : NULL, endpoint6_len);
                     if (tracker_started)
-                        ESP_LOGI(TAG, "Tracker bootstrap started with STUN endpoint");
+                        ESP_LOGI(TAG, "Tracker bootstrap started (IPv4=%s IPv6=%s)",
+                                 endpoint4_len ? "yes" : "no", endpoint6_len ? "yes" : "no");
                 } else if (tracker_started) {
-                    adaptx_tracker_update_endpoint(mapped);
+                    adaptx_tracker_update_endpoints(endpoint4_len ? endpoint4 : NULL, endpoint4_len,
+                        endpoint6_len ? endpoint6 : NULL, endpoint6_len);
                 }
             }
 
-            uint8_t tracker_peer[6];
-            while (xQueueReceive(tracker_peer_queue, tracker_peer, 0) == pdTRUE) {
+            uint8_t tracker_item[19];
+            while (xQueueReceive(tracker_peer_queue, tracker_item, 0) == pdTRUE) {
+                uint8_t peer_len = tracker_item[0];
+                if (peer_len != 6 && peer_len != 18) continue;
+                uint8_t *tracker_peer = tracker_item + 1;
                 uint8_t before = known_seed_count;
-                add_seed_once(node, tracker_peer, 6, known_seed_addrs, known_seed_lens, &known_seed_count);
+                add_seed_once(node, tracker_peer, peer_len, known_seed_addrs, known_seed_lens, &known_seed_count);
                 if (known_seed_count != before) {
-                    ESP_LOGI(TAG, "Tracker peer: %u.%u.%u.%u:%u",
-                             tracker_peer[0], tracker_peer[1],
-                             tracker_peer[2], tracker_peer[3],
-                             ((unsigned)tracker_peer[4] << 8) | tracker_peer[5]);
+                    if (peer_len == 6)
+                        ESP_LOGI(TAG, "Tracker IPv4 peer: %u.%u.%u.%u:%u", tracker_peer[0], tracker_peer[1], tracker_peer[2], tracker_peer[3], ((unsigned)tracker_peer[4] << 8) | tracker_peer[5]);
+                    else
+                        ESP_LOGI(TAG, "Tracker IPv6 peer discovered (port %u)", ((unsigned)tracker_peer[16] << 8) | tracker_peer[17]);
                 }
             }
         }

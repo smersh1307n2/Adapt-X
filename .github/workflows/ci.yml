@@ -103,3 +103,27 @@ jobs:
             src/AdaptX.Core/adapt_x_core.wasm
           if-no-files-found: warn
           retention-days: 7
+
+  esp-idf-firmware:
+    name: "${{ matrix.target }} ESP-IDF firmware build"
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:v5.4.1
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [ esp32, esp32c3 ]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build ESP-IDF firmware
+        shell: bash
+        run: |
+          set -euo pipefail
+          source "${IDF_PATH}/export.sh"
+          BUILD_DIR="${GITHUB_WORKSPACE}/build-esp32-${{ matrix.target }}"
+          SDKCONFIG="${GITHUB_WORKSPACE}/sdkconfig-ci-${{ matrix.target }}"
+          idf.py -C esp32 -B "${BUILD_DIR}" -D "SDKCONFIG=${SDKCONFIG}" set-target "${{ matrix.target }}"
+          idf.py -C esp32 -B "${BUILD_DIR}" -D "SDKCONFIG=${SDKCONFIG}" build

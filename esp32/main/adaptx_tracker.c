@@ -48,8 +48,10 @@ typedef struct {
 
 static QueueHandle_t s_peer_queue;
 static uint64_t s_node_id;
-static uint8_t s_stun_endpoint[6];
-static bool s_endpoint_ready;
+static uint8_t s_ipv4_endpoint[6];
+static uint8_t s_ipv6_endpoint[18];
+static bool s_ipv4_ready;
+static bool s_ipv6_ready;
 static portMUX_TYPE s_tracker_mux = portMUX_INITIALIZER_UNLOCKED;
 static bool s_task_started;
 static bool s_paused;
@@ -200,8 +202,18 @@ static bool is_public_ipv4(const uint8_t *ip)
     return true;
 }
 
+static bool is_public_ipv6(const uint8_t *ip)
+{
+    static const uint8_t zero[16] = {0};
+    if (memcmp(ip, zero, 16) == 0) return false;
+    if (ip[0] == 0xFF || (ip[0] == 0xFE && (ip[1] & 0xC0) == 0x80)) return false;
+    if ((ip[0] & 0xFE) == 0xFC) return false; /* ULA is not globally routable. */
+    if (memcmp(ip, zero, 10) == 0 && ip[10] == 0xFF && ip[11] == 0xFF) return false;
+    return true;
+}
+
 static int tracker_parse_response(const tracker_http_response_t *response,
-                                  const uint8_t own_endpoint[6])
+                                  const uint8_t *own_endpoint, uint8_t own_endpoint_len)
 {
     const uint8_t *data = response->body;
     size_t len = response->length;
@@ -216,21 +228,28 @@ static int tracker_parse_response(const tracker_http_response_t *response,
         if (!benc_read_bytes(data, len, &offset, &key, &key_len))
             return -1;
 
-        if (key_len == 5 && memcmp(key, "peers", 5) == 0) {
+        if ((key_len == 5 && memcmp(key, "peers", 5) == 0) ||
+            (key_len == 6 && memcmp(key, "peers6", 6) == 0)) {
+            bool ipv6 = key_len == 6;
+            size_t stride = ipv6 ? 18 : 6;
             const uint8_t *compact;
             size_t compact_len;
             if (!benc_read_bytes(data, len, &offset, &compact, &compact_len) ||
-                (compact_len % 6) != 0)
+                (compact_len % stride) != 0)
                 return -1;
 
-            for (size_t i = 0; i < compact_len; i += 6) {
+            for (size_t i = 0; i < compact_len; i += stride) {
                 const uint8_t *peer = compact + i;
-                uint16_t port = ((uint16_t)peer[4] << 8) | peer[5];
-                if (port == 0 || !is_public_ipv4(peer) ||
-                    memcmp(peer, own_endpoint, 6) == 0)
+                uint16_t port = ((uint16_t)peer[stride - 2] << 8) | peer[stride - 1];
+                if (port == 0 || (ipv6 ? !is_public_ipv6(peer) : !is_public_ipv4(peer)) ||
+                    (own_endpoint_len == stride && memcmp(peer, own_endpoint, stride) == 0))
                     continue;
-                if (s_peer_queue)
-                    (void)xQueueSend(s_peer_queue, peer, 0);
+                if (s_peer_queue) {
+                    uint8_t item[19] = {0};
+                    item[0] = (uint8_t)stride;
+                    memcpy(item + 1, peer, stride);
+                    (void)xQueueSend(s_peer_queue, item, 0);
+                }
             }
         } else if (key_len == 8 && memcmp(key, "interval", 8) == 0) {
             if (!benc_read_integer(data, len, &offset, &interval))
@@ -253,19 +272,21 @@ static int tracker_parse_response(const tracker_http_response_t *response,
     return interval;
 }
 
-static int tracker_announce_one(const uint8_t endpoint[6],
+static int tracker_announce_one(const uint8_t *endpoint, uint8_t endpoint_len,
                                 const uint8_t info_hash[20],
-                                const uint8_t peer_id[20],
-                                bool started)
+                                const uint8_t peer_id[20], bool started)
 {
     char query[TRACKER_QUERY_MAX] = {0};
     size_t used = 0;
     char port_text[8], ip_text[16];
-
+    bool ipv6 = endpoint_len == 18;
+    if (endpoint_len != 6 && !ipv6) return -1;
+    size_t port_offset = endpoint_len - 2;
     snprintf(port_text, sizeof(port_text), "%u",
-             (unsigned)(((uint16_t)endpoint[4] << 8) | endpoint[5]));
-    snprintf(ip_text, sizeof(ip_text), "%u.%u.%u.%u",
-             endpoint[0], endpoint[1], endpoint[2], endpoint[3]);
+             (unsigned)(((uint16_t)endpoint[port_offset] << 8) | endpoint[port_offset + 1]));
+    if (!ipv6)
+        snprintf(ip_text, sizeof(ip_text), "%u.%u.%u.%u",
+                 endpoint[0], endpoint[1], endpoint[2], endpoint[3]);
 
     if (!append_bytes(query, sizeof(query), &used, "info_hash", info_hash, 20) ||
         !append_bytes(query, sizeof(query), &used, "peer_id", peer_id, 20) ||
@@ -275,7 +296,7 @@ static int tracker_announce_one(const uint8_t endpoint[6],
         !append_text(query, sizeof(query), &used, "left", "1") ||
         !append_text(query, sizeof(query), &used, "compact", "1") ||
         !append_text(query, sizeof(query), &used, "numwant", "50") ||
-        !append_text(query, sizeof(query), &used, "ip", ip_text) ||
+        (!ipv6 && !append_text(query, sizeof(query), &used, "ip", ip_text)) ||
         (started && !append_text(query, sizeof(query), &used, "event", "started"))) {
         ESP_LOGW(TAG, "Tracker query buffer too small");
         return -1;
@@ -293,7 +314,8 @@ static int tracker_announce_one(const uint8_t endpoint[6],
         .timeout_ms = 8000,
         .event_handler = tracker_http_event,
         .user_data = &response,
-        .crt_bundle_attach = esp_crt_bundle_attach
+        .crt_bundle_attach = esp_crt_bundle_attach,
+        .addr_type = ipv6 ? HTTP_ADDR_TYPE_INET6 : HTTP_ADDR_TYPE_INET
     };
 
     esp_http_client_handle_t client = esp_http_client_init(&config);
@@ -309,7 +331,7 @@ static int tracker_announce_one(const uint8_t endpoint[6],
         return -1;
     }
 
-    return tracker_parse_response(&response, endpoint);
+    return tracker_parse_response(&response, endpoint, endpoint_len);
 }
 
 static void tracker_build_identity(uint64_t node_id,
@@ -352,93 +374,94 @@ static void tracker_task(void *arg)
     uint8_t permutation_index = 0;
     tracker_build_identity(s_node_id, info_hashes, peer_id, &permutation_index);
 
-    uint8_t last_endpoint[6] = {0};
-    bool have_endpoint = false;
-    bool have_attempt = false;
+    uint8_t last4[6] = {0}, last6[18] = {0};
+    bool had4 = false, had6 = false, attempted = false;
     uint64_t next_refresh_ms = 0;
 
     for (;;) {
-        uint8_t endpoint[6];
-        bool ready;
-        bool paused = false;
+        uint8_t endpoint4[6], endpoint6[18];
+        bool ready4, ready6, paused;
         portENTER_CRITICAL(&s_tracker_mux);
-        ready = s_endpoint_ready;
-        paused = s_paused;
-        memcpy(endpoint, s_stun_endpoint, sizeof(endpoint));
+        ready4 = s_ipv4_ready; ready6 = s_ipv6_ready; paused = s_paused;
+        memcpy(endpoint4, s_ipv4_endpoint, sizeof(endpoint4));
+        memcpy(endpoint6, s_ipv6_endpoint, sizeof(endpoint6));
         portEXIT_CRITICAL(&s_tracker_mux);
-        if (paused) {
-            vTaskDelay(pdMS_TO_TICKS(2000));
-            continue;
-        }
+        if (paused) { vTaskDelay(pdMS_TO_TICKS(2000)); continue; }
 
         uint64_t now_ms = (uint64_t)(esp_timer_get_time() / 1000);
-        bool changed = ready &&
-            (!have_attempt || memcmp(endpoint, last_endpoint, 6) != 0);
-
-        if (ready && (changed || now_ms >= next_refresh_ms)) {
-            int refresh = 60;
+        bool changed4 = ready4 && (!attempted || !had4 || memcmp(endpoint4, last4, 6) != 0);
+        bool changed6 = ready6 && (!attempted || !had6 || memcmp(endpoint6, last6, 18) != 0);
+        if ((ready4 || ready6) && (changed4 || changed6 || now_ms >= next_refresh_ms)) {
+            int refresh = TRACKER_RETRY_INTERVAL;
             bool any_success = false;
-            bool started = !have_endpoint || changed;
-
+            bool started4 = !had4 || changed4;
+            bool started6 = !had6 || changed6;
             for (int pos = 0; pos < TRACKER_SWARM_COUNT; pos++) {
                 uint8_t swarm = s_permutations[permutation_index][pos];
-                int interval = tracker_announce_one(
-                    endpoint, info_hashes[swarm], peer_id, started);
-                if (interval > 0) {
-                    any_success = true;
-                    if (interval > refresh) refresh = interval;
+                if (ready4) {
+                    int interval = tracker_announce_one(endpoint4, 6, info_hashes[swarm], peer_id, started4);
+                    if (interval > 0) { any_success = true; if (interval > refresh) refresh = interval; }
+                }
+                if (ready6) {
+                    int interval = tracker_announce_one(endpoint6, 18, info_hashes[swarm], peer_id, started6);
+                    if (interval > 0) { any_success = true; if (interval > refresh) refresh = interval; }
                 }
                 vTaskDelay(pdMS_TO_TICKS(250));
             }
-
-            memcpy(last_endpoint, endpoint, 6);
-            have_attempt = true;
+            if (ready4) { memcpy(last4, endpoint4, 6); had4 = true; }
+            if (ready6) { memcpy(last6, endpoint6, 18); had6 = true; }
+            attempted = true;
             if (any_success) {
-                have_endpoint = true;
-                ESP_LOGI(TAG, "STUN endpoint %u.%u.%u.%u:%u announced; refresh=%ds",
-                         endpoint[0], endpoint[1], endpoint[2], endpoint[3],
-                         ((unsigned)endpoint[4] << 8) | endpoint[5], refresh);
+                ESP_LOGI(TAG, "Tracker announce complete: IPv4=%s IPv6=%s refresh=%ds",
+                         ready4 ? "yes" : "no", ready6 ? "yes" : "no", refresh);
             } else {
                 refresh = TRACKER_RETRY_INTERVAL;
                 ESP_LOGW(TAG, "All tracker announces failed; retry in %ds", refresh);
             }
-            uint64_t finished_ms = (uint64_t)(esp_timer_get_time() / 1000);
-            next_refresh_ms = finished_ms + (uint64_t)refresh * 1000;
+            next_refresh_ms = (uint64_t)(esp_timer_get_time() / 1000) + (uint64_t)refresh * 1000;
         }
-
         vTaskDelay(pdMS_TO_TICKS(1000));
     }
 }
 
 bool adaptx_tracker_start(uint64_t node_id, QueueHandle_t peer_queue,
-                          const uint8_t stun_endpoint[6])
+                          const uint8_t *endpoint4, uint8_t endpoint4_len,
+                          const uint8_t *endpoint6, uint8_t endpoint6_len)
 {
-    if (!peer_queue || !stun_endpoint) return false;
-
+    if (!peer_queue || (endpoint4_len != 0 && (!endpoint4 || endpoint4_len != 6)) ||
+        (endpoint6_len != 0 && (!endpoint6 || endpoint6_len != 18)) ||
+        (endpoint4_len == 0 && endpoint6_len == 0)) return false;
     portENTER_CRITICAL(&s_tracker_mux);
     if (s_task_started) {
-        memcpy(s_stun_endpoint, stun_endpoint, 6);
-        s_endpoint_ready = true;
+        s_ipv4_ready = endpoint4_len == 6; s_ipv6_ready = endpoint6_len == 18;
+        if (s_ipv4_ready) memcpy(s_ipv4_endpoint, endpoint4, 6);
+        if (s_ipv6_ready) memcpy(s_ipv6_endpoint, endpoint6, 18);
         portEXIT_CRITICAL(&s_tracker_mux);
         return true;
     }
-    s_node_id = node_id;
-    s_peer_queue = peer_queue;
-    memcpy(s_stun_endpoint, stun_endpoint, 6);
-    s_endpoint_ready = true;
+    s_node_id = node_id; s_peer_queue = peer_queue;
+    s_ipv4_ready = endpoint4_len == 6; s_ipv6_ready = endpoint6_len == 18;
+    if (s_ipv4_ready) memcpy(s_ipv4_endpoint, endpoint4, 6);
+    if (s_ipv6_ready) memcpy(s_ipv6_endpoint, endpoint6, 18);
     s_task_started = true;
     portEXIT_CRITICAL(&s_tracker_mux);
-
-    BaseType_t result = xTaskCreate(tracker_task, "adaptx_tracker",
-                                    8192, NULL, 3, NULL);
+    BaseType_t result = xTaskCreate(tracker_task, "adaptx_tracker", 8192, NULL, 3, NULL);
     if (result != pdPASS) {
-        portENTER_CRITICAL(&s_tracker_mux);
-        s_task_started = false;
-        portEXIT_CRITICAL(&s_tracker_mux);
-        ESP_LOGE(TAG, "Failed to create tracker task");
-        return false;
+        portENTER_CRITICAL(&s_tracker_mux); s_task_started = false; portEXIT_CRITICAL(&s_tracker_mux);
+        ESP_LOGE(TAG, "Failed to create tracker task"); return false;
     }
     return true;
+}
+
+void adaptx_tracker_update_endpoints(const uint8_t *endpoint4, uint8_t endpoint4_len,
+                                     const uint8_t *endpoint6, uint8_t endpoint6_len)
+{
+    portENTER_CRITICAL(&s_tracker_mux);
+    s_ipv4_ready = endpoint4 && endpoint4_len == 6;
+    s_ipv6_ready = endpoint6 && endpoint6_len == 18;
+    if (s_ipv4_ready) memcpy(s_ipv4_endpoint, endpoint4, 6);
+    if (s_ipv6_ready) memcpy(s_ipv6_endpoint, endpoint6, 18);
+    portEXIT_CRITICAL(&s_tracker_mux);
 }
 
 void adaptx_tracker_set_paused(bool paused)
@@ -448,23 +471,20 @@ void adaptx_tracker_set_paused(bool paused)
     portEXIT_CRITICAL(&s_tracker_mux);
 }
 
-void adaptx_tracker_update_endpoint(const uint8_t stun_endpoint[6])
-{
-    if (!stun_endpoint) return;
-    portENTER_CRITICAL(&s_tracker_mux);
-    if (!s_endpoint_ready || memcmp(s_stun_endpoint, stun_endpoint, 6) != 0)
-        memcpy(s_stun_endpoint, stun_endpoint, 6);
-    s_endpoint_ready = true;
-    portEXIT_CRITICAL(&s_tracker_mux);
-}
 
 #else
 
 bool adaptx_tracker_start(uint64_t node_id, QueueHandle_t peer_queue,
-                          const uint8_t stun_endpoint[6])
+                          const uint8_t *endpoint4, uint8_t endpoint4_len,
+                          const uint8_t *endpoint6, uint8_t endpoint6_len)
 {
-    (void)node_id; (void)peer_queue; (void)stun_endpoint;
-    return false;
+    (void)node_id; (void)peer_queue; (void)endpoint4; (void)endpoint4_len;
+    (void)endpoint6; (void)endpoint6_len; return false;
+}
+void adaptx_tracker_update_endpoints(const uint8_t *endpoint4, uint8_t endpoint4_len,
+                                     const uint8_t *endpoint6, uint8_t endpoint6_len)
+{
+    (void)endpoint4; (void)endpoint4_len; (void)endpoint6; (void)endpoint6_len;
 }
 
 void adaptx_tracker_set_paused(bool paused)
@@ -472,9 +492,5 @@ void adaptx_tracker_set_paused(bool paused)
     (void)paused;
 }
 
-void adaptx_tracker_update_endpoint(const uint8_t stun_endpoint[6])
-{
-    (void)stun_endpoint;
-}
 
 #endif
