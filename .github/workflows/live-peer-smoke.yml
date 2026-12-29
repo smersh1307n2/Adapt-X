@@ -1,0 +1,41 @@
+name: AdaptX live peer smoke
+
+on:
+  push:
+    paths:
+      - ".github/workflows/live-peer-smoke.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  live-peer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "9.0.x"
+
+      - name: Build current AdaptX demo node
+        run: dotnet build src/AdaptX.Demo/AdaptX.Demo.csproj -c Release
+
+      - name: Keep independent UDP peer online
+        shell: bash
+        run: |
+          set +e
+          timeout --signal=INT --kill-after=10s 300s \
+            dotnet src/AdaptX.Demo/bin/Release/net9.0/adaptx-demo.dll \
+            < <(printf 'node\\n')
+          rc=$?
+          set -e
+          if [[ "$rc" -eq 124 || "$rc" -eq 130 || "$rc" -eq 0 ]]; then
+            echo "Live peer test window ended (exit=$rc)."
+          else
+            echo "Live peer process failed (exit=$rc)." >&2
+            exit "$rc"
+          fi
