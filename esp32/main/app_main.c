@@ -137,9 +137,9 @@ static EventGroupHandle_t s_wifi_event_group;
 #define WIFI_FAIL_BIT      BIT1
 
 static int s_retry_num = 0;
+static esp_netif_t *s_sta_netif = NULL;
 #if CONFIG_ADAPTX_LAN_DISCOVERY
 static uint32_t s_sta_ip_addr = 0; /* network byte order */
-static esp_netif_t *s_sta_netif = NULL;
 #endif
 #define MAX_RETRY 10
 
