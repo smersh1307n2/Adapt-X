@@ -95,7 +95,7 @@ The regression suite completed with **73/73 tests passing**, including the 30-en
 | Local Windows node | `188.0.30.251:7710` | `1B1784FB8C086CDD2D386E202C362EEB` |
 | GitHub Actions node | `172.210.151.16:38977` | `AB0B621F6BAFC03FAFCC513F0A58FC44` |
 
-The test used the same STUN-mapped UDP sockets for tracker announce, JOIN/punch traffic, keepalive, and application packets. A fresh test-only tracker swarm (`adaptx-wan-app-probe-v3`) avoided stale endpoints from earlier Actions runs.
+Each node kept one UDP socket open for STUN, JOIN/punch traffic, keepalive, and application packets; the resulting STUN-derived endpoint was announced separately over HTTPS to the tracker. A fresh test-only tracker swarm (`adaptx-wan-app-probe-v3`) avoided stale endpoints from earlier Actions runs.
 
 Both nodes reached `ONLINE` with `Neighbors=1`; packet receive/transmit counters continued increasing during the observation window. The local node's final observed counters included `PktRx=129`, `PktTx=133`, `Sent=1`, `Recv=1`. The Actions node reported `PktRx=181`, `PktTx=148`, `Sent=1`, `Recv=1`.
 
