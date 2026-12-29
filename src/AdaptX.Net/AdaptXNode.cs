@@ -239,11 +239,11 @@ public sealed class AdaptXNode : IAsyncDisposable
         foreach (var seed in options.Seeds)
         {
             string key = $"{seed.Address}:{seed.Port}";
-            _knownSeeds.Add(key); // pre-populate dedup set from initial seeds
             var addr = EndPointToAddr(seed);
             int addrPtr = _wireBuf + _miscOffset + 500;
             _core.WriteBytes(addrPtr, addr);
-            _core.NodeAddSeed(_nodePtr, addrPtr, (byte)addr.Length);
+            if (_core.NodeAddSeed(_nodePtr, addrPtr, (byte)addr.Length) > 0)
+                _knownSeeds.Add(key);
         }
 
         _httpRelayUrl = options.HttpRelayUrl ?? options.BeaconUrl;
@@ -352,7 +352,7 @@ public sealed class AdaptXNode : IAsyncDisposable
             if (result.Succeeded)
                 _lastTrackerEndpoint = stunEndpoint;
             Console.WriteLine(
-                $"[Tracker] STUN {stunEndpoint} announced; peers={result.Peers.Count}, newSeeds={added}, " +
+                $"[Tracker] STUN {stunEndpoint} announced; peers={result.Peers.Count}, newCandidates={added}, " +
                 $"refresh={result.RefreshIntervalSeconds}s, trackerOk={result.Succeeded}");
 
             int refreshSeconds = result.Succeeded ? result.RefreshIntervalSeconds : 60;
@@ -384,18 +384,29 @@ public sealed class AdaptXNode : IAsyncDisposable
 
     private int AddTrackerSeeds(IEnumerable<IPEndPoint> peers)
     {
-        int added = 0;
-        foreach (IPEndPoint peer in peers)
+        // All platform profiles retain up to 30 unique bootstrap candidates.
+        // This candidate list is separate from the active neighbor table.
+        // Contact one randomized entry point; keep the rest for sequential failover.
+        var candidates = peers.ToList();
+        for (int i = candidates.Count - 1; i > 0; i--)
         {
-            if (AddSeed(peer))
+            int j = System.Security.Cryptography.RandomNumberGenerator.GetInt32(i + 1);
+            (candidates[i], candidates[j]) = (candidates[j], candidates[i]);
+        }
+
+        int added = 0;
+        bool connectFirstCandidate = true;
+        foreach (IPEndPoint peer in candidates)
+        {
+            if (AddSeedInternal(peer, 0, connectFirstCandidate))
             {
                 added++;
+                connectFirstCandidate = false;
                 SeedDiscovered?.Invoke(peer);
             }
         }
         return added;
     }
-
     private async Task TrackerWaitLoopAsync(CancellationToken ct)
     {
         while (!ct.IsCancellationRequested)
@@ -420,7 +431,7 @@ public sealed class AdaptXNode : IAsyncDisposable
                 int refreshSeconds = result.Succeeded ? result.RefreshIntervalSeconds : 60;
                 Console.WriteLine(
                     $"[Tracker] STUN {endpoint} announced; peers={result.Peers.Count}, " +
-                    $"newSeeds={added}, trackerOk={result.Succeeded}");
+                    $"newCandidates={added}, trackerOk={result.Succeeded}");
 
                 await TrackerRefreshLoopAsync(refreshSeconds, ct).ConfigureAwait(false);
                 return;
@@ -568,18 +579,8 @@ public sealed class AdaptXNode : IAsyncDisposable
                     if (!p.TryGetProperty("address", out var addrEl)) continue;
                     string? addr = addrEl.GetString();
                     if (string.IsNullOrEmpty(addr)) continue;
-                    if (_knownSeeds.Contains(addr)) continue;
-                    if (TryParseAddress(addr, out var ep))
-                    {
-                        _knownSeeds.Add(addr);
-                        var coreAddr = EndPointToAddr(ep);
-                        int addrPtr = _wireBuf + _miscOffset + 500;
-                        lock (_coreLock)
-                        {
-                            _core.WriteBytes(addrPtr, coreAddr);
-                            _core.NodeAddSeed(_nodePtr, addrPtr, (byte)coreAddr.Length);
-                        }
-                        added++;
+                    if (!TryParseAddress(addr, out var ep) || !AddSeed(ep)) continue;
+                    added++;
 
                         // If peer has a real srflx address, start UDP hole punch
                         if (p.TryGetProperty("srflxAddress", out var srflxEl))
@@ -614,7 +615,6 @@ public sealed class AdaptXNode : IAsyncDisposable
                                     _epToHolo[srflxStr] = (holoLo, holoHi, DateTime.UtcNow);
                                     Console.WriteLine($"[Punch] Started hole punch to {srflxStr} (NAT={natType})");
                                 }
-                            }
                         }
                     }
                 }
@@ -666,16 +666,8 @@ public sealed class AdaptXNode : IAsyncDisposable
                     if (!p.TryGetProperty("address", out var addrEl)) continue;
                     string addr = addrEl.GetString() ?? "";
                     if (string.IsNullOrEmpty(addr)) continue;
-                    if (_knownSeeds.Contains(addr)) continue;
-                    if (TryParseAddress(addr, out var ep))
-                    {
-                        _knownSeeds.Add(addr);
-                        var coreAddr = EndPointToAddr(ep);
-                        int addrPtr = _wireBuf + _miscOffset + 500;
-                        _core.WriteBytes(addrPtr, coreAddr);
-                        _core.NodeAddSeed(_nodePtr, addrPtr, (byte)coreAddr.Length);
+                    if (TryParseAddress(addr, out var ep) && AddSeed(ep))
                         added++;
-                    }
                 }
             }
             return added;
@@ -1204,6 +1196,9 @@ public sealed class AdaptXNode : IAsyncDisposable
     }
 
     public bool AddSeed(IPEndPoint seed, ulong peerNodeId = 0)
+        => AddSeedInternal(seed, peerNodeId, connectImmediately: true);
+
+    private bool AddSeedInternal(IPEndPoint seed, ulong peerNodeId, bool connectImmediately)
     {
         string key = $"{seed.Address}:{seed.Port}";
         byte[] addr = EndPointToAddr(seed);
@@ -1212,55 +1207,53 @@ public sealed class AdaptXNode : IAsyncDisposable
         byte[]? directJoinPkt = null;
         lock (_coreLock)
         {
-            // Deduplication inside lock — atomic check-and-add
-            if (!_knownSeeds.Add(key)) return false;
+            // Do not poison the dedup set when the bounded core seed table rejects an endpoint.
+            if (_knownSeeds.Contains(key)) return false;
             _core.WriteBytes(addrPtr, addr);
-            _core.NodeAddSeed(_nodePtr, addrPtr, (byte)addr.Length);
-            // Kick bootstrap immediately after new seed appears
-            joinSent = _core.BootstrapStep(_nodePtr, NowMs());
+            if (_core.NodeAddSeed(_nodePtr, addrPtr, (byte)addr.Length) <= 0)
+                return false;
+            _knownSeeds.Add(key);
 
-            // adaptx_bootstrap_step early-returns 0 once the node is ONLINE with neighbors,
-            // meaning seeds added after first bootstrap (all chord connections) never receive
-            // a JOIN. Build and send the JOIN directly so every seeded peer learns our
-            // HoloID and address, sends PONG back, and populates our neighbor addr_len.
-            if (joinSent <= 0)
+            if (connectImmediately)
             {
-                var (holoLo, holoHi) = _core.NodeGetHoloId(_nodePtr);
-                int joinBufPtr = _wireBuf + _miscOffset + 450;
-                int joinLen = _core.WireWriteJoin(
-                    joinBufPtr, 100,
-                    (uint)(_nodeId & 0xFFFFFFFF),  // src_id (truncated)
-                    _nodeId, (ulong)0,             // node_id lo/hi
-                    holoLo, holoHi,                // holo_id lo/hi
-                    (byte)0);                      // device_class
-                if (joinLen > 0)
+                // Tracker discovery stores the full candidate pool but contacts
+                // only one entry point. The core retries the next seed if JOIN
+                // receives no response; a live bootstrap node returns referrals.
+                joinSent = _core.BootstrapStep(_nodePtr, NowMs());
+
+                // If already ONLINE, BootstrapStep intentionally does not restart
+                // joining. Send one direct JOIN to this newly selected entry point.
+                if (joinSent <= 0)
                 {
-                    directJoinPkt = _core.ReadBytes(joinBufPtr, joinLen);
-                    joinSent = 1;
+                    var (holoLo, holoHi) = _core.NodeGetHoloId(_nodePtr);
+                    int joinBufPtr = _wireBuf + _miscOffset + 450;
+                    int joinLen = _core.WireWriteJoin(
+                        joinBufPtr, 100,
+                        (uint)(_nodeId & 0xFFFFFFFF),
+                        _nodeId, (ulong)0,
+                        holoLo, holoHi,
+                        _options.DeviceClass);
+                    if (joinLen > 0)
+                    {
+                        directJoinPkt = _core.ReadBytes(joinBufPtr, joinLen);
+                        joinSent = 1;
+                    }
                 }
             }
 
-            // If peer NodeId is known, pre-populate node_id_lo in the neighbor entry
-            // so adaptx_chord_closest can use this peer as a chord shortcut immediately
-            // (without waiting for PONG which carries node_id_lo).
             if (peerNodeId != 0)
-            {
                 _core.NodeSetNeighborNodeId(_nodePtr, addrPtr, (byte)addr.Length, peerNodeId);
-            }
         }
-        // Send direct JOIN outside lock so we don't hold _coreLock during I/O
+
         if (directJoinPkt != null && _udp != null)
         {
             try { _udp.Send(directJoinPkt, directJoinPkt.Length, seed); }
             catch { /* ignore transient send errors */ }
         }
         if (joinSent > 0)
-        {
             SeedJoinSent?.Invoke(seed);
-        }
         return true;
     }
-
     private async Task RunAsync()
     {
         var token = _cts.Token;

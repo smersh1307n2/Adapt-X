@@ -21,6 +21,7 @@ SPDX-FileCopyrightText: Copyright (c) 2026 Smersh
 
   <ItemGroup>
     <ProjectReference Include="../../src/AdaptX.Core/AdaptX.Core.csproj" />
+    <ProjectReference Include="../../src/AdaptX.Net/AdaptX.Net.csproj" />
   </ItemGroup>
 
 </Project>

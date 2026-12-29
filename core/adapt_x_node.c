@@ -72,6 +72,7 @@ struct adaptx_node {
     uint8_t                 seed_addrs[ADAPTX_MAX_SEEDS][ADAPTX_ADDR_SIZE];
     uint8_t                 seed_addr_lens[ADAPTX_MAX_SEEDS];
     uint8_t                 seed_count;
+    uint8_t                 seed_probe_cursor; /* bounded round-robin probes across candidates */
 
     /* Timing */
     uint32_t                last_tick_ms;
@@ -898,12 +899,46 @@ int32_t adaptx_node_resolve_req(adaptx_node_t* node,
  * Add seed node
  * ═══════════════════════════════════════════ */
 
-void adaptx_add_seed(adaptx_node_t* node, const uint8_t* addr, uint8_t addr_len) {
-    if (node->seed_count >= ADAPTX_MAX_SEEDS) return;
-    uint8_t len = addr_len < ADAPTX_ADDR_SIZE ? addr_len : ADAPTX_ADDR_SIZE;
+int32_t adaptx_add_seed(adaptx_node_t* node, const uint8_t* addr, uint8_t addr_len) {
+    if (!node || !addr || addr_len < 4 || addr_len > ADAPTX_ADDR_SIZE) return -1;
+    uint8_t len = addr_len;
+    for (uint8_t i = 0; i < node->seed_count; i++) {
+        if (node->seed_addr_lens[i] != len) continue;
+        uint8_t same = 1;
+        for (uint8_t b = 0; b < len; b++) {
+            if (node->seed_addrs[i][b] != addr[b]) { same = 0; break; }
+        }
+        if (same) return 0;
+    }
+    if (node->seed_count >= ADAPTX_MAX_SEEDS) return 0;
     memcpy(node->seed_addrs[node->seed_count], addr, len);
     node->seed_addr_lens[node->seed_count] = len;
     node->seed_count++;
+    return 1;
+}
+#define ADAPTX_SEED_PROBE_BATCH 2u
+
+/* The seed table is a candidate pool, not a set of 30 live connections.
+ * Probe only a small rotating batch; JOIN retries select one entry at a time. */
+static int32_t adaptx_seed_send_probe_batch(adaptx_node_t* node,
+                                             const uint8_t* data,
+                                             uint16_t data_len,
+                                             uint8_t max_targets) {
+    if (!node || !data || data_len == 0 || node->seed_count == 0 || max_targets == 0)
+        return 0;
+
+    int32_t sent = 0;
+    uint8_t checked = 0;
+    while (checked < node->seed_count && sent < max_targets) {
+        uint8_t idx = (uint8_t)(node->seed_probe_cursor % node->seed_count);
+        node->seed_probe_cursor = (uint8_t)((idx + 1u) % node->seed_count);
+        checked++;
+        if (node->seed_addr_lens[idx] == 0) continue;
+        if (outbox_push_prio(node, node->seed_addrs[idx],
+                             node->seed_addr_lens[idx], data, data_len))
+            sent++;
+    }
+    return sent;
 }
 
 /* ═══════════════════════════════════════════
@@ -1171,19 +1206,35 @@ static void handle_neighbors(adaptx_node_t* node, const uint8_t* data, uint16_t 
     uint8_t count;
     if (adaptx_wire_read_neighbors(data, len, entries, ADAPTX_MAX_NEIGHBORS, &count) < 0) return;
 
-    /* Add received neighbors to our table.
-     * Do NOT store from_addr as proxy — we have no guarantee these neighbors
-     * are reachable at that address. Real addresses are learned via direct PING/PONG.
-     * Only update the sender itself (who we know is directly reachable). */
-
-    /* Update/touch the sender in our neighbor table */
-    {
-        /* We don't have sender's HoloID yet from this packet alone — it comes via PONG.
-         * Just note: sender's address is already stored from the JOIN/PING exchange.
-         * We don't attempt to store sender here to avoid double-entry. */
+    /* Entry zero is the responder itself (the JOIN->NEIGHBORS wire contract).
+     * Its UDP source address is authoritative because this packet arrived directly.
+     * Remaining entries are referrals only; never copy the responder address onto them. */
+    if (count > 0 && addr_len > 0 && addr_len <= ADAPTX_ADDR_SIZE &&
+        !ADAPTX_HOLO_EQ(entries[0].holo_id, node->holo_id)) {
+        int32_t sender_idx = adaptx_nb_find(&node->neighbors, entries[0].holo_id);
+        if (sender_idx < 0) {
+            sender_idx = adaptx_nb_add(&node->neighbors, entries[0].holo_id,
+                                       entries[0].node_id_lo,
+                                       entries[0].rtt_ema, entries[0].load,
+                                       entries[0].curvature, entries[0].flags,
+                                       entries[0].subnet_id);
+        } else {
+            node->neighbors.entries[sender_idx].node_id_lo = entries[0].node_id_lo;
+            node->neighbors.entries[sender_idx].rtt_ema = entries[0].rtt_ema;
+            node->neighbors.entries[sender_idx].load = entries[0].load;
+            node->neighbors.entries[sender_idx].curvature = entries[0].curvature;
+            node->neighbors.entries[sender_idx].flags |= entries[0].flags;
+            node->neighbors.entries[sender_idx].subnet_id = entries[0].subnet_id;
+        }
+        if (sender_idx >= 0) {
+            memcpy(node->nb_addrs[sender_idx], from_addr, addr_len);
+            node->nb_addr_lens[sender_idx] = addr_len;
+            adaptx_nb_touch(&node->neighbors, (uint8_t)sender_idx, uptime_sec(node, now_ms));
+        }
     }
 
-    for (uint8_t i = 0; i < count; i++) {
+    /* Entries after zero are referrals; their direct endpoints are not known yet. */
+    for (uint8_t i = 1; i < count; i++) {
         if (ADAPTX_HOLO_EQ(entries[i].holo_id, node->holo_id)) continue; /* Skip self */
         int32_t idx = adaptx_nb_find(&node->neighbors, entries[i].holo_id);
         if (idx < 0) {
@@ -2819,11 +2870,7 @@ void adaptx_tick(adaptx_node_t* node, uint32_t now_ms) {
         int32_t plen = adaptx_wire_write_nat_probe(probe, sizeof(probe),
                         truncate_id(node->node_id));
         if (plen > 0) {
-            for (uint8_t s = 0; s < node->seed_count; s++) {
-                if (node->seed_addr_lens[s] == 0) continue;
-                outbox_push_prio(node, node->seed_addrs[s], node->seed_addr_lens[s],
-                                 probe, (uint16_t)plen);
-            }
+            adaptx_seed_send_probe_batch(node, probe, (uint16_t)plen, ADAPTX_SEED_PROBE_BATCH);
         }
         node->nat.last_probe_ms = now_ms;
     }
@@ -2841,11 +2888,7 @@ void adaptx_tick(adaptx_node_t* node, uint32_t now_ms) {
                         truncate_id(node->node_id), node->nat.public_addr,
                         node->nat.public_addr_len);
         if (plen > 0) {
-            for (uint8_t s = 0; s < node->seed_count; s++) {
-                if (node->seed_addr_lens[s] == 0) continue;
-                outbox_push_prio(node, node->seed_addrs[s], node->seed_addr_lens[s],
-                                 punch, (uint16_t)plen);
-            }
+            adaptx_seed_send_probe_batch(node, punch, (uint16_t)plen, ADAPTX_SEED_PROBE_BATCH);
         }
         node->nat.last_keepalive_ms = now_ms;
     }
@@ -2939,30 +2982,19 @@ void adaptx_tick(adaptx_node_t* node, uint32_t now_ms) {
             }
         }
 
-        /* Seed keepalive ping: seeds are pinged directly even when they have
-         * no neighbor-table entry (yet). Without this, a node whose table
-         * holds only address-less ghosts can never initiate contact and rots
-         * into a permanent partition. Skip seeds already covered above. */
-        for (uint8_t s = 0; s < node->seed_count; s++) {
-            if (node->seed_addr_lens[s] == 0) continue;
-            uint8_t covered = 0;
-            for (uint8_t i = 0; i < node->neighbors.count; i++) {
-                if (node->nb_addr_lens[i] != node->seed_addr_lens[s]) continue;
-                uint8_t match = 1;
-                for (uint8_t b = 0; b < node->seed_addr_lens[s]; b++) {
-                    if (node->nb_addrs[i][b] != node->seed_addrs[s][b]) { match = 0; break; }
-                }
-                if (match) { covered = 1; break; }
-            }
-            if (covered) continue;
+        /* A 30-entry tracker result is a failover pool, not 30 neighbor links.
+         * Keep direct neighbors alive above. Only when none remain, probe one
+         * candidate at a time so a lost bootstrap path can be recovered. */
+        uint8_t has_direct_neighbor = 0;
+        for (uint8_t i = 0; i < node->neighbors.count; i++) {
+            if (node->nb_addr_lens[i] > 0) { has_direct_neighbor = 1; break; }
+        }
+        if (!has_direct_neighbor && node->seed_count > 0) {
             uint8_t buf[64];
             int32_t ping_len = adaptx_wire_write_ping(buf, sizeof(buf),
                                 truncate_id(node->node_id), now_ms, node->node_id.lo);
-            if (ping_len > 0) {
-                outbox_push_ctrl(node, node->seed_addrs[s],
-                                 node->seed_addr_lens[s],
-                                 buf, (uint16_t)ping_len);
-            }
+            if (ping_len > 0)
+                adaptx_seed_send_probe_batch(node, buf, (uint16_t)ping_len, 1);
         }
     }
 
@@ -3573,14 +3605,8 @@ int32_t adaptx_node_send_nat_probe(adaptx_node_t* node, uint32_t now_ms) {
     int32_t plen = adaptx_wire_write_nat_probe(probe, sizeof(probe),
                     truncate_id(node->node_id));
     if (plen <= 0) return -1;
-    int sent = 0;
-    for (uint8_t s = 0; s < node->seed_count; s++) {
-        if (node->seed_addr_lens[s] == 0) continue;
-        if (outbox_push_prio(node, node->seed_addrs[s], node->seed_addr_lens[s],
-                             probe, (uint16_t)plen)) {
-            sent++;
-        }
-    }
+    int32_t sent = adaptx_seed_send_probe_batch(
+        node, probe, (uint16_t)plen, ADAPTX_SEED_PROBE_BATCH);
     node->nat.last_probe_ms = now_ms;
     return sent;
 }

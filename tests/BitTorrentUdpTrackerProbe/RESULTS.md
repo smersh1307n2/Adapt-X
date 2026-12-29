@@ -41,6 +41,47 @@ Repeated with a different unique info-hash on Demonii:
 - Public trackers may change policy, expire peers, rate-limit, or block non-BitTorrent use.
 - One developer PC/network is not enough to establish availability from Russia or from ESP32 networks.
 
-## UDP listener self-test\n\nThe optional UDP listener and direct-probe mode were compiled and tested on loopback: listener bound to `0.0.0.0:33339`, received `ADAPTX-UDP-PING` from `127.0.0.1`, and returned `ADAPTX-UDP-PONG`. This validates the test harness only, not public inbound reachability.\n\n## Current decision
+## UDP listener self-test
 
-**Keep investigating; do not integrate into AdaptX yet.** The address-directory part works. The next decisive test is two real AdaptX-like UDP listeners on different Internet connections, each announcing its listening port, then sending a direct UDP packet to the peer endpoint returned by the tracker.
+The optional UDP listener and direct-probe mode were compiled and tested on loopback: listener bound to `0.0.0.0:33339`, received `ADAPTX-UDP-PING` from `127.0.0.1`, and returned `ADAPTX-UDP-PONG`. This validates the test harness only, not public inbound reachability.
+
+## Later cross-network HTTPS rendezvous + UDP punch (2026-12-28)
+
+A later experiment superseded the earlier "do not integrate yet" decision for the HTTPS tracker path. It used:
+
+- HTTPS announce: `https://tracker.aburaya.live:443/announce`
+- Two nodes on different Internet connections.
+- Each node announced the IPv4 endpoint returned by STUN for its already-open UDP socket.
+- Both nodes retrieved the other node's endpoint from the tracker.
+- The same UDP sockets were then used for the existing direct punch exchange.
+- Each side received 29 UDP packets; bidirectional PONG exchange passed 14/15.
+- 30-second keepalive test passed.
+
+This is a separate result from the earlier BEP 15 UDP-tracker probe above. The successful rendezvous test does not make the UDP trackers reliable; it validates the HTTPS announce + STUN endpoint + direct UDP punch sequence.
+
+## Bootstrap pool target
+
+Adapt-X requests up to **30 unique peer endpoints** from the tracker as bootstrap candidates. The tracker may return fewer; 30 is the client request/cap, not a guarantee that the public tracker stores exactly 30 active peers. Each online node announces its own STUN-derived endpoint and refreshes it using the tracker's interval.
+
+The intended bootstrap population is up to **30 online nodes** that keep their UDP sockets open and can serve as entry points. Each node can retain up to 30 unique tracker endpoints in the core's bounded seed-candidate array (210 bytes for the 30 six-byte IPv4 endpoints plus lengths). The 30 endpoints are a candidate/failover pool, not 30 simultaneous links per node. Results are shuffled so newcomers spread their first contact across the pool. A newcomer sends JOIN to one selected entry point; while it remains in JOINING, the core retries the next candidate every 3 seconds if no response arrives. The responding bootstrap node returns itself first and its existing neighbors as referrals. Periodic NAT/relay probes are limited to a rotating two-peer batch, and seed PING fallback contacts one candidate at a time only when no directly reachable neighbor remains.
+
+A JOIN response puts the responding bootstrap node in NEIGHBORS entry zero. The newcomer binds that entry to the actual UDP source address of the response; the remaining entries are referrals and do not inherit the responder's address. The newcomer can route FIND_NODE or application traffic through its directly reachable first hop while it learns more peers, then use direct UDP paths when endpoints are known. Adapt-X's own overlay can forward routed packets; the tracker itself never carries Adapt-X traffic.
+
+The node also performs a local hairpin self-check by sending a probe to its own STUN-mapped endpoint through the same UDP socket. This diagnoses NAT loopback support without asking another node to run the test; a failed hairpin check does not imply that remote peers cannot reach the node.
+
+## Current decision
+
+**HTTPS tracker rendezvous is validated for the tested two-node scenario and is the path to integrate.** Keep the earlier UDP tracker measurements as historical probe results only. Do not treat an announce response alone as proof of UDP reachability; the direct punch test is the decisive check.
+## Adapt-X local UDP bootstrap integration (2026-12-29)
+
+A three-node integration test used three real AdaptXNode instances with separate bound UDP sockets on the same Windows host:
+
+1. Existing peer C was joined through bootstrap node B.
+2. Newcomer A knew only B's UDP endpoint and sent JOIN.
+3. B returned NEIGHBORS with itself as entry zero and C as a referral.
+4. A sent an application message to C without having C's UDP endpoint directly; B forwarded it through the existing Adapt-X overlay.
+5. C received the exact application payload.
+
+**Result: PASS.** This validates actual .NET UDP socket send/receive, JOIN/NEIGHBORS referral handling, and routed APP delivery on one host. It is not a substitute for the separate cross-network STUN/tracker/hole-punch test.
+
+The regression suite completed with **73/73 tests passing**, including the 30-entry seed table, duplicate/overflow rejection, one-JOIN-for-30-candidates policy, WASM bootstrap exchange, and the three-node UDP referral test. The local .NET build environment currently prevents a normal MSBuild invocation; C# assemblies and the test assembly were compiled with the installed Roslyn compiler, then executed by VSTest.

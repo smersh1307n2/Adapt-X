@@ -424,8 +424,8 @@ public sealed class WasmCore : IDisposable
     public void NodeDestroy(int nodePtr)
         => Fn("adaptx_destroy").Invoke(nodePtr);
 
-    public void NodeAddSeed(int nodePtr, int addrPtr, byte addrLen)
-        => Fn("adaptx_add_seed").Invoke(nodePtr, addrPtr, (int)addrLen);
+    public int NodeAddSeed(int nodePtr, int addrPtr, byte addrLen)
+        => (int)Fn("adaptx_add_seed").Invoke(nodePtr, addrPtr, (int)addrLen)!;
 
     public void NodeOnReceive(int nodePtr, int dataPtr, ushort dataLen,
                               int fromAddrPtr, byte addrLen, uint nowMs)

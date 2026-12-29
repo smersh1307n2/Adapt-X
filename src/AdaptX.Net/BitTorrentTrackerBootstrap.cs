@@ -26,7 +26,8 @@ internal static class BitTorrentTrackerBootstrap
 {
     private const int SwarmCount = 4;
     private const int DefaultRefreshSeconds = 1800;
-    private const int MaxPeers = 16;
+    // Adapt-X keeps up to 30 tracker-discovered bootstrap candidates per announce cycle.
+    private const int MaxPeers = 30;
     private const int MaxResponseBytes = 32768;
 
     private static readonly int[][] Permutations = BuildPermutations();
@@ -124,7 +125,7 @@ internal static class BitTorrentTrackerBootstrap
         AppendText(query, "downloaded", "0");
         AppendText(query, "left", "1");
         AppendText(query, "compact", "1");
-        AppendText(query, "numwant", "50");
+        AppendText(query, "numwant", "30");
         AppendText(query, "ip", endpoint.Address.ToString());
         if (started)
             AppendText(query, "event", "started");

@@ -43,7 +43,7 @@
   #define ADAPTX_VNET_TX_QUEUE           1
   #define ADAPTX_VNET_TX_SENTLOG         8
   #define ADAPTX_VNET_RELAY_LIMIT        8
-  #define ADAPTX_MAX_SEEDS               2
+  #define ADAPTX_MAX_SEEDS               30
   #define ADAPTX_MAX_TTL                 32
   #define ADAPTX_BLOOM_BITS              128
   #define ADAPTX_HOLOID_JITTER_MS        200
@@ -67,7 +67,7 @@
   #define ADAPTX_VNET_TX_QUEUE           2
   #define ADAPTX_VNET_TX_SENTLOG         8
   #define ADAPTX_VNET_RELAY_LIMIT        8
-  #define ADAPTX_MAX_SEEDS               4
+  #define ADAPTX_MAX_SEEDS               30
   #define ADAPTX_MAX_TTL                 64
   #define ADAPTX_BLOOM_BITS              128
   #define ADAPTX_HOLOID_JITTER_MS        100
@@ -91,7 +91,7 @@
   #define ADAPTX_VNET_TX_QUEUE           4
   #define ADAPTX_VNET_TX_SENTLOG         16
   #define ADAPTX_VNET_RELAY_LIMIT        16
-  #define ADAPTX_MAX_SEEDS               4
+  #define ADAPTX_MAX_SEEDS               30
   #define ADAPTX_MAX_TTL                 128
   #define ADAPTX_BLOOM_BITS              256
   #define ADAPTX_HOLOID_JITTER_MS        100

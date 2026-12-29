@@ -941,7 +941,7 @@ ADAPTX_EXPORT("adaptx_get_holo_id_parts")
 void adaptx_get_holo_id_parts(const adaptx_node_t* node, uint64_t* out_lo, uint64_t* out_hi);
 
 ADAPTX_EXPORT("adaptx_add_seed")
-void adaptx_add_seed(adaptx_node_t* node,
+int32_t adaptx_add_seed(adaptx_node_t* node,
                       const uint8_t* addr, uint8_t addr_len);
 
 /* ═══════════════════════════════════════════════════════════
