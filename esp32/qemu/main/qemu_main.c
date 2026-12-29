@@ -80,7 +80,7 @@ static bool test_lan_beacon_wire(void) {
     return true;
 }
 
-static bool test_core_smoke(void) {
+static bool run_core_smoke_test(void) {
     const uint32_t heap_before = esp_get_free_heap_size();
     adaptx_node_t *node = adaptx_create_parts(0xA001u, 0, ADAPTX_DEV_MCU_STD);
     if (!node) {
