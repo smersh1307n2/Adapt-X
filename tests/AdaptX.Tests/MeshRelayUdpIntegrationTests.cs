@@ -1,0 +1,135 @@
+/*
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ * SPDX-FileCopyrightText: Copyright (c) 2026 Smersh
+ */
+
+using System.Net;
+using System.Reflection;
+using AdaptX.Core;
+using AdaptX.Net;
+using Xunit;
+
+namespace AdaptX.Tests;
+
+public sealed class MeshRelayUdpIntegrationTests
+{
+    [Fact]
+    public async Task RelaySession_ForwardsThroughThirdNode_AndReturnRouteWorks()
+    {
+        await using var source = new AdaptXNode(CreateOptions(0xA001, deviceClass: 1));
+        await using var relay = new AdaptXNode(CreateOptions(0xB001, deviceClass: 4));
+        await using var target = new AdaptXNode(CreateOptions(0xC001, deviceClass: 1));
+
+        Assert.NotNull(source.LocalEndpoint);
+        Assert.NotNull(relay.LocalEndpoint);
+        Assert.NotNull(target.LocalEndpoint);
+
+        var forwardReceived = NewMessageSource();
+        var reverseReceived = NewMessageSource();
+        target.MessageReceived += message => forwardReceived.TrySetResult(message.Payload);
+        source.MessageReceived += message => reverseReceived.TrySetResult(message.Payload);
+
+        // A and B know only R. R has direct UDP links to both.
+        Assert.True(source.AddSeed(relay.LocalEndpoint!));
+        Assert.True(relay.AddSeed(source.LocalEndpoint!));
+        Assert.True(relay.AddSeed(target.LocalEndpoint!));
+        Assert.True(target.AddSeed(relay.LocalEndpoint!));
+
+        // Wait for the three real UDP sockets to exchange JOIN/PING/NEIGHBORS.
+        await WaitUntilAsync(
+            () => relay.CanRoute(source.HoloId) && relay.CanRoute(target.HoloId),
+            TimeSpan.FromSeconds(8));
+
+        int established = 0;
+        await WaitUntilAsync(() =>
+        {
+            established = source.RelayEstablish(target.HoloId);
+            return established > 0;
+        }, TimeSpan.FromSeconds(8));
+
+        Assert.True(established > 0, "Source did not establish a session through the relay-capable neighbor.");
+
+        byte[] forwardPayload = System.Text.Encoding.UTF8.GetBytes("A-to-B-via-R");
+        byte[] appFrame = BuildAppFrame(source, forwardPayload);
+        Assert.True(source.RelaySend(target.HoloId, appFrame) > 0,
+            "RelaySend did not enqueue a RELAY_REQ.");
+
+        Assert.Equal(forwardPayload,
+            await forwardReceived.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+
+        // B has no direct address for A. Its only neighbor is R, which routes
+        // the response back to A over the same three-node UDP topology.
+        byte[] reversePayload = System.Text.Encoding.UTF8.GetBytes("B-to-A-via-R");
+        Assert.True(await target.SendAsync(source.HoloId, reversePayload));
+        Assert.Equal(reversePayload,
+            await reverseReceived.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+    }
+
+    [Fact]
+    public async Task EdgeRouter_IsNotAdvertisedAsTransitRelay()
+    {
+        await using var source = new AdaptXNode(CreateOptions(0xA101, deviceClass: 1));
+        await using var edge = new AdaptXNode(CreateOptions(0xB101, deviceClass: 1));
+        await using var target = new AdaptXNode(CreateOptions(0xC101, deviceClass: 1));
+
+        Assert.True(source.AddSeed(edge.LocalEndpoint!));
+        Assert.True(edge.AddSeed(source.LocalEndpoint!));
+        Assert.True(edge.AddSeed(target.LocalEndpoint!));
+        Assert.True(target.AddSeed(edge.LocalEndpoint!));
+
+        await WaitUntilAsync(
+            () => edge.CanRoute(source.HoloId) && edge.CanRoute(target.HoloId),
+            TimeSpan.FromSeconds(8));
+
+        Assert.Equal(-1, source.RelayEstablish(target.HoloId));
+    }
+
+    private static TaskCompletionSource<byte[]> NewMessageSource() =>
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    private static byte[] BuildAppFrame(AdaptXNode node, byte[] payload)
+    {
+        const BindingFlags Flags = BindingFlags.Instance | BindingFlags.NonPublic;
+        var type = typeof(AdaptXNode);
+        var core = (WasmCore)type.GetField("_core", Flags)!.GetValue(node)!;
+        int wireBuffer = (int)type.GetField("_wireBuf", Flags)!.GetValue(node)!;
+        int miscOffset = (int)type.GetField("_miscOffset", Flags)!.GetValue(node)!;
+        int payloadPtr = wireBuffer + miscOffset;
+        int appPtr = payloadPtr + 200;
+
+        core.WriteBytes(payloadPtr, payload);
+        int frameLength = core.WireWriteApp(
+            appPtr,
+            (ushort)(core.GetMaxPacket() - 20),
+            (uint)(node.HoloId.lo & 0xFFFFFFFF),
+            payloadPtr,
+            (ushort)payload.Length);
+
+        Assert.True(frameLength > 0, "Failed to encode APP frame for RELAY_REQ.");
+        return core.ReadBytes(appPtr, frameLength);
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> condition, TimeSpan timeout)
+    {
+        var deadline = DateTime.UtcNow + timeout;
+        while (DateTime.UtcNow < deadline)
+        {
+            if (condition()) return;
+            await Task.Delay(50);
+        }
+
+        Assert.True(condition(), $"Condition was not met within {timeout}.");
+    }
+
+    private static AdaptXNodeOptions CreateOptions(ulong nodeId, byte deviceClass) => new()
+    {
+        NodeId = nodeId,
+        DeviceClass = deviceClass,
+        BindPort = 0,
+        StunServerHost = IPAddress.Loopback.ToString(),
+        StunServerPort = 9,
+        TickInterval = TimeSpan.FromMilliseconds(10),
+        LanDiscoveryEnabled = false,
+        TrackerBootstrapEnabled = false
+    };
+}
