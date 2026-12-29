@@ -3020,9 +3020,17 @@ void adaptx_tick(adaptx_node_t* node, uint32_t now_ms) {
      *
      * HoloID space is divided into 8 sectors (top 3 bits = sector 0..7).
      * We alternate: probe uncovered sector if any, else Kademlia finger. */
+    uint8_t direct_neighbor_count = 0;
+    for (uint8_t i = 0; i < node->neighbors.count; i++) {
+        if (node->nb_addr_lens[i] > 0) direct_neighbor_count++;
+    }
+    /* Converge faster while joining or after losing links; return to the
+     * low-traffic 30s cadence once at least three direct links are healthy. */
+    uint32_t finger_probe_interval = direct_neighbor_count < 3 ? 5000u :
+                                    ADAPTX_FINGER_PROBE_MS;
     if (node->state >= ADAPTX_STATE_ONLINE &&
-        node->neighbors.count > 0 &&
-        (now_ms - node->last_finger_ms) >= ADAPTX_FINGER_PROBE_MS) {
+        direct_neighbor_count > 0 &&
+        (now_ms - node->last_finger_ms) >= finger_probe_interval) {
         node->last_finger_ms = now_ms;
 
         adaptx_holo_t target_holo = {0, 0};
