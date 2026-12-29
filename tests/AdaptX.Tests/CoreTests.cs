@@ -740,15 +740,16 @@ public class NodeOrchestratorTests : IDisposable
         int hasPacket = _core.NodePollOutgoing(nodePtr, outPtr);
         Assert.Equal(1, hasPacket); // true = 1
 
-        // Read the packet data — first 6 bytes = addr, then 256 bytes = data, then 2 bytes = data_len
+        // Outgoing struct reserves the configured address field (18 bytes in dual-stack mode).
+        int addrSize = _core.GetAddrSize();
         byte[] addr = _core.ReadBytes(outPtr, 6);
         Assert.Equal(127, addr[0]);
         Assert.Equal(0, addr[1]);
         Assert.Equal(0, addr[2]);
         Assert.Equal(1, addr[3]);
 
-        // Read message type from data (after addr[6])
-        byte[] msgType = _core.ReadBytes(outPtr + 6, 1);
+        // Read message type from data after the full address field.
+        byte[] msgType = _core.ReadBytes(outPtr + addrSize, 1);
         Assert.Equal(0x10, msgType[0]); // JOIN
 
         // No more packets
@@ -779,7 +780,7 @@ public class NodeOrchestratorTests : IDisposable
         int hasPacket = _core.NodePollOutgoing(nodePtr, outPtr);
         Assert.Equal(1, hasPacket);
 
-        // Verify it's a PONG (type = 0x02 at data offset 6 in outgoing struct)
+        // Verify it's a PONG at the profile-dependent data offset.
         byte[] msgType = _core.ReadBytes(outPtr + 6, 1);
         Assert.Equal(0x02, msgType[0]); // PONG
 
