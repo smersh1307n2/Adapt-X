@@ -127,3 +127,26 @@ jobs:
           SDKCONFIG="${GITHUB_WORKSPACE}/sdkconfig-ci-${{ matrix.target }}"
           idf.py -C esp32 -B "${BUILD_DIR}" -D "SDKCONFIG=${SDKCONFIG}" set-target "${{ matrix.target }}"
           idf.py -C esp32 -B "${BUILD_DIR}" -D "SDKCONFIG=${SDKCONFIG}" build
+          idf.py -C esp32 -B "${BUILD_DIR}" -D "SDKCONFIG=${SDKCONFIG}" size | tee "${BUILD_DIR}/footprint-size.txt"
+          idf.py -C esp32 -B "${BUILD_DIR}" -D "SDKCONFIG=${SDKCONFIG}" size-components | tee "${BUILD_DIR}/footprint-components.txt"
+          idf.py -C esp32 -B "${BUILD_DIR}" -D "SDKCONFIG=${SDKCONFIG}" size-files | tee "${BUILD_DIR}/footprint-files.txt"
+          if [ "${{ matrix.target }}" = "esp32" ]; then
+            NM=xtensa-esp32-elf-nm
+          else
+            NM=riscv32-esp-elf-nm
+          fi
+          "${NM}" -S --size-sort "${BUILD_DIR}/adapt_x_node.elf" > "${BUILD_DIR}/footprint-symbols.txt"
+          grep -E 'g_node|adaptx' "${BUILD_DIR}/footprint-symbols.txt" > "${BUILD_DIR}/footprint-adaptx-symbols.txt" || true
+
+      - name: Upload firmware and memory footprint report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: adaptx-esp32-footprint-${{ matrix.target }}
+          path: |
+            build-esp32-${{ matrix.target }}/adapt_x_node.bin
+            build-esp32-${{ matrix.target }}/adapt_x_node.elf
+            build-esp32-${{ matrix.target }}/adapt_x_node.map
+            build-esp32-${{ matrix.target }}/footprint-*.txt
+          if-no-files-found: warn
+          retention-days: 14
