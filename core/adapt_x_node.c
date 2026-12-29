@@ -161,8 +161,8 @@ static int32_t node_nb_add(adaptx_node_t* node, adaptx_holo_t holo_id,
     if (!node) return -1;
     int32_t existing = adaptx_nb_find(&node->neighbors, holo_id);
     uint8_t was_full = node->neighbors.count >= ADAPTX_MAX_NEIGHBORS;
-    int32_t idx = node_nb_add(node, holo_id, node_id_lo,
-                                rtt_ema, load, curvature, flags, subnet_id);
+    int32_t idx = adaptx_nb_add(&node->neighbors, holo_id, node_id_lo,
+                                  rtt_ema, load, curvature, flags, subnet_id);
     if (idx >= 0 && existing < 0 && was_full) {
         memset(node->nb_addrs[idx], 0, ADAPTX_ADDR_SIZE);
         node->nb_addr_lens[idx] = 0;
