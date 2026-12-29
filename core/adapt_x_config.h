@@ -126,7 +126,7 @@
 #define ADAPTX_NEIGHBOR_WIRE_SIZE_CFG 32
 #define ADAPTX_NEIGHBOR_WIRE_EXT_SIZE 38  /* legacy 32B neighbor + 6B IPv4:port */
 #define ADAPTX_NEIGHBOR_WIRE_ADDR_BASE_SIZE 33 /* 32B metadata + 1B address length; address bytes follow */
-#define ADAPTX_CLOSE_SLOTS              12 /* v9c: guaranteed closest-to-self neighborhood */
+#define ADAPTX_CLOSE_SLOTS              16 /* v9c: guaranteed closest-to-self neighborhood */
 /* v10/v12: Zero-heap anti-Sybil (/24 IPv4, /64 IPv6) & anti-amplification guards */
 #define ADAPTX_MAX_PER_SUBNET24         2    /* max public IPv4 peers from same /24 (LAN exempt) */
 #define ADAPTX_MAX_PER_SUBNET64         2    /* max public IPv6 peers from same /64 (LAN/ULA/LL exempt) */

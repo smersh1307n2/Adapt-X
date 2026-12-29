@@ -114,23 +114,29 @@ static void insert_nb(vnode_t* nodes, uint32_t self_id, uint32_t cand,
     int cand_fills_empty = (ver >= 2 && bcnt[cand_b] == 0);
     int worst = -1;
     int worst_score = -1000000;
+    uint8_t is_close[64];
+    memset(is_close, 0, sizeof(is_close));
+    if (ver == 3) {
+        u128_t ds[64];
+        for (uint16_t i = 0; i < self->nb_count; i++) {
+            ds[i].hi = ref.hi ^ nodes[self->nb[i]].holo.hi;
+            ds[i].lo = ref.lo ^ nodes[self->nb[i]].holo.lo;
+        }
+        for (int s = 0; s < ADAPTX_CLOSE_SLOTS && s < self->nb_count; s++) {
+            int bi = -1;
+            for (uint16_t i = 0; i < self->nb_count; i++) {
+                if (is_close[i]) continue;
+                if (bi < 0 || xor_lt(ds[i], ds[bi])) bi = (int)i;
+            }
+            if (bi >= 0) is_close[bi] = 1;
+        }
+    }
     for (uint16_t i = 0; i < self->nb_count; i++) {
+        if (ver == 3 && is_close[i]) continue;
         if (ver >= 1 && can_relay_v(&nodes[self->nb[i]], ver) && relay_cnt <= 2) continue;
         int b = bkts[i];
         int dup = bcnt[b];
         if (ver >= 2 && dup <= 1 && !cand_fills_empty) continue;
-        if (ver == 3) {
-            /* v9c 2-Zone Hybrid: ALWAYS protect the 20 closest XOR peers to self!
-             * Guarantees mutual visibility inside dst's own neighborhood at N=10k..1M! */
-            int closer = 0;
-            u128_t my_d = { ref.hi ^ nodes[self->nb[i]].holo.hi, ref.lo ^ nodes[self->nb[i]].holo.lo };
-            for (uint16_t z = 0; z < self->nb_count; z++) {
-                if (z == i) continue;
-                u128_t zd = { ref.hi ^ nodes[self->nb[z]].holo.hi, ref.lo ^ nodes[self->nb[z]].holo.lo };
-                if (xor_lt(zd, my_d)) closer++;
-            }
-            /* fast pure Kademlia+CLZ */
-        }
         int rtt = sim_rtt_ms(self, &nodes[self->nb[i]]);
         int score = dup * 200 + rtt - (self->nb_direct[i] ? 60 : 0);
         if (ver >= 2 && cand_fills_empty && dup <= 1) score = -100000;

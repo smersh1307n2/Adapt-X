@@ -1075,7 +1075,7 @@ adaptx_holo_t adaptx_nb_make_bucket_probe(adaptx_holo_t self_holo, uint8_t bucke
 
 /* ── v9b: Zero-allocation iterative Kademlia lookup frontier (alpha=3, K=8) ── */
 #ifndef ADAPTX_LOOKUP_K
-#define ADAPTX_LOOKUP_K      32 /* v9c: verified +13% delivery @ 10k vs K=16, 0B static BSS */
+#define ADAPTX_LOOKUP_K      48 /* v9c: verified +13% delivery @ 10k vs K=16, 0B static BSS */
 #endif
 #define ADAPTX_LOOKUP_ALPHA  3
 

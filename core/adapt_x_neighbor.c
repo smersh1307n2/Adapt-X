@@ -28,7 +28,7 @@ adaptx_neighbor_table_t* adaptx_nb_get_table_ptr(void) {
 
 void adaptx_nb_init(adaptx_neighbor_table_t* table, uint32_t ring_pos) {
     adaptx_holo_t zero_holo = {0, 0};
-    adaptx_bloom_t zero_bloom = {0, 0};
+    adaptx_bloom_t zero_bloom = {0};
     for (int i = 0; i < ADAPTX_MAX_NEIGHBORS; i++) {
         table->entries[i].holo_id  = zero_holo;
         table->entries[i].rtt_ema  = 0;
@@ -293,15 +293,19 @@ int32_t adaptx_nb_find_worst(const adaptx_neighbor_table_t* table) {
 
         /* Fallback: if all buckets unique, evict highest RTT+load (no routing hole) */
         if (worst_idx < 0 && pass == 1) {
-            for (uint8_t i = 0; i < table->count; i++) {
-                const adaptx_neighbor_t* nb = &table->entries[i];
-                if (i == (uint8_t)table->ring_successor_idx) continue;
-                if (nb->flags & ADAPTX_FLAG_IS_GATEWAY)      continue;
-                if (nb->last_seen == 0) continue; /* handled in pass 0 */
-                int32_t ev_score = (int32_t)nb->rtt_ema + (int32_t)nb->load * 16;
-                if (ev_score > worst_score) {
-                    worst_score = ev_score;
-                    worst_idx   = i;
+            /* Pass 1b: respect close_mask even when all CLZ buckets are unique */
+            for (uint8_t sub = 0; sub < 2 && worst_idx < 0; sub++) {
+                for (uint8_t i = 0; i < table->count; i++) {
+                    const adaptx_neighbor_t* nb = &table->entries[i];
+                    if (i == (uint8_t)table->ring_successor_idx) continue;
+                    if (nb->flags & ADAPTX_FLAG_IS_GATEWAY)      continue;
+                    if (nb->last_seen == 0) continue; /* handled in pass 0 */
+                    if (sub == 0 && close_mask[i]) continue;
+                    int32_t ev_score = (int32_t)nb->rtt_ema + (int32_t)nb->load * 16;
+                    if (ev_score > worst_score) {
+                        worst_score = ev_score;
+                        worst_idx   = i;
+                    }
                 }
             }
         }

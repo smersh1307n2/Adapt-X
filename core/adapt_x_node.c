@@ -160,6 +160,7 @@ struct adaptx_node {
     uint8_t                     x25519_ready;
     adaptx_lookup_t             active_lookup;
     uint8_t                     active_lookup_on;
+    uint32_t                    active_lookup_last_ms;
 
     /* Socket layer — dual mode: static pool OR dynamic via platform allocator.
      * When platform.mem_alloc is set: sock_active/sock_free are linked lists
@@ -3054,6 +3055,7 @@ void adaptx_on_receive(adaptx_node_t* node,
                         }
                     }
                 }
+                node->active_lookup_last_ms = now_ms;
                 if (!adaptx_lookup_is_done(&node->active_lookup)) {
                     uint8_t qidx[ADAPTX_LOOKUP_ALPHA];
                     uint8_t qn = adaptx_lookup_next_queries(&node->active_lookup,
@@ -3247,6 +3249,51 @@ static void node_nb_remove(adaptx_node_t* node, uint8_t idx) {
 /* Bootstrap retry: 3 seconds */
 #define ADAPTX_BOOTSTRAP_RETRY_MS  3000
 
+#ifndef ADAPTX_LOOKUP_TIMEOUT_MS
+#define ADAPTX_LOOKUP_TIMEOUT_MS 1500u
+#endif
+static void active_lookup_tick(adaptx_node_t* node, uint32_t now_ms) {
+    if (!node || !node->active_lookup_on) return;
+    if (adaptx_lookup_is_done(&node->active_lookup)) {
+        node->active_lookup_on = 0;
+        return;
+    }
+    if ((uint32_t)(now_ms - node->active_lookup_last_ms) < ADAPTX_LOOKUP_TIMEOUT_MS) return;
+    /* Fail timed-out INFLIGHT queries so UDP drops cannot stall iterative lookup */
+    uint8_t timed_out = 0;
+    uint64_t ids[ADAPTX_LOOKUP_K];
+    uint8_t n_ids = 0;
+    for (uint8_t i = 0; i < node->active_lookup.count; i++) {
+        if (node->active_lookup.entries[i].state == ADAPTX_LOOKUP_INFLIGHT) {
+            ids[n_ids++] = node->active_lookup.entries[i].node_id_lo;
+        }
+    }
+    for (uint8_t i = 0; i < n_ids; i++) {
+        adaptx_lookup_mark_failed_id(&node->active_lookup, ids[i]);
+        timed_out++;
+    }
+    node->active_lookup_last_ms = now_ms;
+    if (!timed_out || adaptx_lookup_is_done(&node->active_lookup)) {
+        if (adaptx_lookup_is_done(&node->active_lookup)) node->active_lookup_on = 0;
+        return;
+    }
+    uint8_t qidx[ADAPTX_LOOKUP_ALPHA];
+    uint8_t qn = adaptx_lookup_next_queries(&node->active_lookup, ADAPTX_LOOKUP_ALPHA, qidx);
+    for (uint8_t k = 0; k < qn; k++) {
+        const adaptx_lookup_entry_t* e = &node->active_lookup.entries[qidx[k]];
+        if (adaptx_addr_is_valid(e->addr_len)) {
+            uint8_t qb[48];
+            int32_t ql = adaptx_wire_write_find_node_req(
+                qb, sizeof(qb), truncate_id(node->node_id),
+                node->active_lookup.target_holo);
+            if (ql > 0) {
+                qb[1] |= ADAPTX_PKT_FLAG_COMPACT;
+                (void)outbox_push(node, e->addr, e->addr_len, qb, (uint16_t)ql);
+            }
+        }
+    }
+}
+
 void adaptx_tick(adaptx_node_t* node, uint32_t now_ms) {
     if (node->boot_ms == 0) {
         node->boot_ms = now_ms;
@@ -3262,6 +3309,7 @@ void adaptx_tick(adaptx_node_t* node, uint32_t now_ms) {
 
     /* Retransmission: check pending packets for timeout */
     pending_tick(node, now_ms);
+    active_lookup_tick(node, now_ms);
 
     /* NAT keepalive / probe */
     if ((now_ms - node->nat.last_probe_ms) > 10000) { /* 10s */
@@ -4897,10 +4945,10 @@ uint8_t adaptx_node_verify_cookie_addr(const adaptx_node_t* node, const uint8_t*
 
 int32_t adaptx_node_start_lookup(adaptx_node_t* node, adaptx_holo_t target_holo,
                                  uint8_t max_rounds, uint32_t now_ms) {
-    (void)now_ms;
     if (!node) return -1;
     adaptx_lookup_init(&node->active_lookup, target_holo, max_rounds);
     node->active_lookup_on = 1;
+    node->active_lookup_last_ms = now_ms;
     for (uint8_t i = 0; i < node->neighbors.count; i++) {
         if (adaptx_addr_is_valid(node->nb_addr_lens[i])) {
             uint64_t nid = node->neighbors.entries[i].node_id_lo
@@ -4930,7 +4978,7 @@ int32_t adaptx_node_start_lookup(adaptx_node_t* node, adaptx_holo_t target_holo,
 uint8_t adaptx_node_lookup_status(const adaptx_node_t* node,
                                   adaptx_holo_t* out_best_holo,
                                   uint8_t* out_done) {
-    if (!node || !node->active_lookup_on) {
+    if (!node || node->active_lookup.count == 0) {
         if (out_done) *out_done = 1;
         return 0;
     }
