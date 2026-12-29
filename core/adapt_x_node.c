@@ -80,6 +80,7 @@ struct adaptx_node {
     uint32_t                last_expire_ms;
     uint32_t                last_finger_ms;
     uint8_t                 finger_probe_idx;  /* round-robin finger index */
+    uint8_t                 ping_probe_idx;    /* round-robin direct-neighbor keepalive */
     uint32_t                boot_ms;
     uint32_t                bootstrap_start_ms;
 
@@ -2892,6 +2893,7 @@ void adaptx_tick(adaptx_node_t* node, uint32_t now_ms) {
         node->last_tick_ms = now_ms;
         node->last_ping_ms = now_ms;
         node->last_expire_ms = now_ms;
+        node->ping_probe_idx = 0;
     }
 
     node->stats.uptime_sec = uptime_sec(node, now_ms);
@@ -2998,25 +3000,35 @@ void adaptx_tick(adaptx_node_t* node, uint32_t now_ms) {
         (now_ms - node->last_ping_ms) >= ADAPTX_PING_INTERVAL_MS) {
         node->last_ping_ms = now_ms;
 
-        /* Ping up to 3 neighbors per interval (round-robin) */
+        /* Ping direct neighbors round-robin without overflowing the control queue.
+         * ESP32 has 12 neighbor slots but only 8 control slots; use the remaining
+         * queue capacity each interval and continue from the next neighbor. */
         if (node->neighbors.count > 0) {
-            /* ESP32's neighbor table is small (12 entries): ping every
-             * directly reachable neighbor in one 10-second interval. */
-            for (uint8_t ping_idx = 0; ping_idx < node->neighbors.count; ping_idx++) {
+            uint8_t count = node->neighbors.count;
+            uint8_t budget = node->platform.on_tx
+                ? count
+                : (uint8_t)(ADAPTX_CTRL_OUTBOX_SIZE - node->ctrl_count);
+            uint8_t scanned = 0;
+            uint8_t sent = 0;
+            uint8_t start_idx = (uint8_t)(node->ping_probe_idx % count);
 
-                if (node->nb_addr_lens[ping_idx] > 0) {
-                    uint8_t buf[64];
-                    int32_t ping_len = adaptx_wire_write_ping(buf, sizeof(buf),
-                                        truncate_id(node->node_id), now_ms, node->node_id.lo);
-                    if (ping_len > 0) {
-                        outbox_push_ctrl(node, node->nb_addrs[ping_idx],
-                                    node->nb_addr_lens[ping_idx],
-                                    buf, (uint16_t)ping_len);
-                    }
+            while (scanned < count && sent < budget) {
+                uint8_t ping_idx = (uint8_t)((start_idx + scanned) % count);
+                scanned++;
+                if (node->nb_addr_lens[ping_idx] == 0) continue;
+
+                uint8_t buf[64];
+                int32_t ping_len = adaptx_wire_write_ping(buf, sizeof(buf),
+                                    truncate_id(node->node_id), now_ms, node->node_id.lo);
+                if (ping_len > 0 &&
+                    outbox_push_ctrl(node, node->nb_addrs[ping_idx],
+                                     node->nb_addr_lens[ping_idx],
+                                     buf, (uint16_t)ping_len)) {
+                    sent++;
                 }
             }
+            node->ping_probe_idx = (uint8_t)((start_idx + scanned) % count);
         }
-
         /* A 30-entry tracker result is a failover pool, not 30 neighbor links.
          * Keep direct neighbors alive above. Only when none remain, probe one
          * candidate at a time so a lost bootstrap path can be recovered. */
