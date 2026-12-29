@@ -120,6 +120,34 @@ public sealed class MeshRelayUdpIntegrationTests
     }
 
     [Fact]
+    public async Task Relay_RejectsRelayRequestsFromUnknownEndpoint()
+    {
+        await using var relay = new AdaptXNode(CreateOptions(0xB301, deviceClass: 4));
+        await using var target = new AdaptXNode(CreateOptions(0xC301, deviceClass: 1));
+        await using var attacker = new AdaptXNode(CreateOptions(0xD301, deviceClass: 1));
+
+        var delivered = NewMessageSource();
+        target.MessageReceived += message => delivered.TrySetResult(message.Payload);
+
+        Assert.True(relay.AddSeed(target.LocalEndpoint!));
+        Assert.True(target.AddSeed(relay.LocalEndpoint!));
+        await WaitUntilAsync(
+            () => relay.CanRoute(target.HoloId),
+            TimeSpan.FromSeconds(8));
+
+        // The attacker is not a neighbor of R. Inject a syntactically valid
+        // RELAY_REQ from an unrelated endpoint to verify that R does not act
+        // as an unauthenticated UDP proxy.
+        byte[] payload = System.Text.Encoding.UTF8.GetBytes("forged-relay-request");
+        byte[] forgedRequest = BuildRelayRequest(attacker, target.HoloId, payload);
+        relay.InjectPacket(forgedRequest, new IPEndPoint(IPAddress.Loopback, 49123));
+
+        await Task.Delay(750);
+        Assert.False(delivered.Task.IsCompleted,
+            "Relay forwarded a RELAY_REQ from an endpoint that is not a known direct neighbor.");
+    }
+
+    [Fact]
     public async Task EdgeRouter_IsNotAdvertisedAsTransitRelay()
     {
         await using var source = new AdaptXNode(CreateOptions(0xA101, deviceClass: 1));
@@ -161,6 +189,43 @@ public sealed class MeshRelayUdpIntegrationTests
 
         Assert.True(frameLength > 0, "Failed to encode APP frame for RELAY_REQ.");
         return core.ReadBytes(appPtr, frameLength);
+    }
+
+    private static byte[] BuildRelayRequest(
+        AdaptXNode node,
+        (ulong lo, ulong hi) target,
+        byte[] payload)
+    {
+        const BindingFlags Flags = BindingFlags.Instance | BindingFlags.NonPublic;
+        var type = typeof(AdaptXNode);
+        var core = (WasmCore)type.GetField("_core", Flags)!.GetValue(node)!;
+        int wireBuffer = (int)type.GetField("_wireBuf", Flags)!.GetValue(node)!;
+        int miscOffset = (int)type.GetField("_miscOffset", Flags)!.GetValue(node)!;
+        int payloadPtr = wireBuffer + miscOffset;
+        int appPtr = payloadPtr + 200;
+        int relayPtr = appPtr + 200;
+
+        core.WriteBytes(payloadPtr, payload);
+        int appLength = core.WireWriteApp(
+            appPtr,
+            (ushort)(core.GetMaxPacket() - 20),
+            (uint)(node.HoloId.lo & 0xFFFFFFFF),
+            payloadPtr,
+            (ushort)payload.Length);
+        Assert.True(appLength > 0, "Failed to encode inner APP frame.");
+        byte[] appFrame = core.ReadBytes(appPtr, appLength);
+        core.WriteBytes(payloadPtr, appFrame);
+
+        int relayLength = core.WireWriteRelayReq(
+            relayPtr,
+            core.GetMaxPacket(),
+            (uint)(node.HoloId.lo & 0xFFFFFFFF),
+            target.lo,
+            target.hi,
+            payloadPtr,
+            (ushort)appFrame.Length);
+        Assert.True(relayLength > 0, "Failed to encode forged RELAY_REQ.");
+        return core.ReadBytes(relayPtr, relayLength);
     }
 
     private static async Task WaitUntilAsync(Func<bool> condition, TimeSpan timeout)
