@@ -2588,6 +2588,21 @@ void adaptx_on_receive(adaptx_node_t* node,
         case ADAPTX_MSG_RELAY_REQ: {
             /* v9: Edge routers (ESP32/MCU) do not serve third-party transit relay */
             if (!ADAPTX_DC_CAN_RELAY((uint8_t)node->device_class)) break;
+
+            /* Only accept relay traffic from a currently known direct neighbor.
+             * RELAY_REQ has no independent session token, so accepting arbitrary
+             * UDP senders would turn every relay-capable node into an open proxy. */
+            uint8_t known_relay_client = 0;
+            for (uint8_t ni = 0; ni < node->neighbors.count; ni++) {
+                if (node->nb_addr_lens[ni] == addr_len &&
+                    addr_len > 0 &&
+                    adaptx_memcmp_local(node->nb_addrs[ni], from_addr, addr_len) == 0) {
+                    known_relay_client = 1;
+                    break;
+                }
+            }
+            if (!known_relay_client) break;
+
             /* Relay request: another node can't reach target directly,
              * asking us to forward. Convert to ROUTE and send via routing. */
             adaptx_holo_t relay_target;
