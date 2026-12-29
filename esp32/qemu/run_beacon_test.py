@@ -134,7 +134,7 @@ def make_qemu_command(target: str, qemu: str, build_dir: Path, flash_path: Path)
     return command
 
 
-def run_until_marker(command: list[str], cwd: Path, timeout_seconds: int) -> bool:
+def run_until_marker(command: list[str], cwd: Path, timeout_seconds: int, offline_core_only: bool = False) -> bool:
     print("Starting QEMU:", " ".join(command), flush=True)
     process = subprocess.Popen(
         command,
@@ -189,7 +189,7 @@ def run_until_marker(command: list[str], cwd: Path, timeout_seconds: int) -> boo
                 process.wait(timeout=5)
         thread.join(timeout=1)
 
-    if passed and args.offline_core_only:
+    if passed and offline_core_only:
         print("PASS: QEMU completed the offline AdaptX core/wire regression tests.", flush=True)
     elif passed:
         print("PASS: QEMU completed the real HTTPS Beacon + AdaptX relay test.", flush=True)
@@ -218,7 +218,7 @@ def main() -> int:
         qemu = resolve_qemu(args.target, args.qemu)
         flash_path = merge_flash(args.target, build_dir)
         command = make_qemu_command(args.target, qemu, build_dir, flash_path)
-        return 0 if run_until_marker(command, build_dir, args.timeout) else 1
+        return 0 if run_until_marker(command, build_dir, args.timeout, args.offline_core_only) else 1
     except (OSError, subprocess.CalledProcessError) as exc:
         print(f"FAIL: {exc}", file=sys.stderr)
         return 2
