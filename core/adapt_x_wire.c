@@ -1170,10 +1170,10 @@ int32_t adaptx_wire_write_find_node_rsp_addrs(uint8_t* buf, uint16_t buf_len,
         buf[off + 22] = entries[i].flags;
         buf[off + 23] = entries[i].subnet_id;
         write_u64(buf + off + 24, entries[i].node_id_lo);
-        if (addrs && addr_lens && addr_lens[i] == ADAPTX_ADDR_SIZE) {
-            memcpy(buf + off + 32, addrs[i], ADAPTX_ADDR_SIZE);
+        if (addrs && addr_lens && addr_lens[i] == ADAPTX_ADDR_SIZE_V4) {
+            memcpy(buf + off + 32, addrs[i], ADAPTX_ADDR_SIZE_V4);
         } else {
-            memset(buf + off + 32, 0, ADAPTX_ADDR_SIZE);
+            memset(buf + off + 32, 0, ADAPTX_ADDR_SIZE_V4);
         }
         off += ADAPTX_NEIGHBOR_WIRE_EXT_SIZE;
     }
@@ -1204,10 +1204,11 @@ int32_t adaptx_wire_read_find_node_rsp_addrs(const uint8_t* buf, uint16_t buf_le
         entries[i].subnet_id  = buf[off + 23];
         entries[i].node_id_lo = read_u64(buf + off + 24);
         if (addrs && addr_lens) {
-            memcpy(addrs[i], buf + off + 32, ADAPTX_ADDR_SIZE);
+            memset(addrs[i], 0, ADAPTX_ADDR_SIZE);
+            memcpy(addrs[i], buf + off + 32, ADAPTX_ADDR_SIZE_V4);
             uint8_t nonzero = 0;
-            for (uint8_t b = 0; b < ADAPTX_ADDR_SIZE; b++) nonzero |= addrs[i][b];
-            addr_lens[i] = nonzero ? ADAPTX_ADDR_SIZE : 0;
+            for (uint8_t b = 0; b < ADAPTX_ADDR_SIZE_V4; b++) nonzero |= addrs[i][b];
+            addr_lens[i] = nonzero ? ADAPTX_ADDR_SIZE_V4 : 0;
         }
         off += ADAPTX_NEIGHBOR_WIRE_EXT_SIZE;
     }
@@ -1335,6 +1336,76 @@ int32_t adaptx_wire_read_find_node_rsp_compact(const uint8_t* buf, uint16_t buf_
         for (int b = 0; b < 6; b++) out_peers[i].addr[b] = buf[off++];
         out_peers[i].flags = buf[off++];
         out_peers[i].rtt_q = buf[off++];
+    }
+    return (int32_t)read_n;
+}
+
+/* ═══════════════════════════════════════════════════════════
+ * v12: Dual-stack Compact FIND_NODE_RSP (ADAPTX_PKT_FLAG_COMPACT_V6)
+ * Entry: holo(16) + alen(1: 6 or 18) + addr(alen) + flags(1) + rtt_q(1)
+ * Fits up to 13 IPv6 peers or 19 IPv4 peers inside 512B MTU.
+ * ═══════════════════════════════════════════════════════════ */
+int32_t adaptx_wire_write_find_node_rsp_compact_ds(uint8_t* buf, uint16_t buf_len,
+                                                   uint64_t sender_id_lo,
+                                                   const adaptx_compact_peer_ds_t* peers,
+                                                   uint8_t count) {
+    if (!buf || (!peers && count > 0) || buf_len < 21) return -1;
+    int32_t h_off = adaptx_wire_write_header(buf, buf_len, ADAPTX_MSG_FIND_NODE_RSP,
+                                             ADAPTX_PKT_FLAG_COMPACT_V6, ADAPTX_MAX_TTL, 0,
+                                             (uint32_t)(sender_id_lo & 0xFFFFFFFFu), 0);
+    if (h_off < 0) return -1;
+    uint16_t max_lim = (buf_len < ADAPTX_MAX_PACKET) ? buf_len : ADAPTX_MAX_PACKET;
+    uint16_t off = (uint16_t)(h_off + 1);
+    uint8_t written = 0;
+    for (uint8_t i = 0; i < count; i++) {
+        uint8_t al = peers[i].addr_len;
+        if (al != 6 && al != 18) continue;
+        uint16_t need = (uint16_t)(16 + 1 + al + 2);
+        if ((uint16_t)(off + need) > max_lim) break;
+        for (int b = 7; b >= 0; b--) buf[off++] = (uint8_t)((peers[i].holo_id.hi >> (b * 8)) & 0xFF);
+        for (int b = 7; b >= 0; b--) buf[off++] = (uint8_t)((peers[i].holo_id.lo >> (b * 8)) & 0xFF);
+        buf[off++] = al;
+        memcpy(buf + off, peers[i].addr, al);
+        off = (uint16_t)(off + al);
+        buf[off++] = peers[i].flags;
+        buf[off++] = peers[i].rtt_q;
+        written++;
+    }
+    buf[h_off] = written;
+    return (int32_t)off;
+}
+
+int32_t adaptx_wire_read_find_node_rsp_compact_ds(const uint8_t* buf, uint16_t buf_len,
+                                                  uint64_t* out_sender_id_lo,
+                                                  adaptx_compact_peer_ds_t* out_peers,
+                                                  uint8_t max_peers) {
+    if (!buf || buf_len < 21 || !out_peers) return -1;
+    adaptx_packet_header_t hdr;
+    int32_t hlen = adaptx_wire_read_header(buf, buf_len, &hdr);
+    if (hlen < 0 || hdr.type != ADAPTX_MSG_FIND_NODE_RSP) return -1;
+    if (!(hdr.flags & ADAPTX_PKT_FLAG_COMPACT_V6)) return -1;
+    if (out_sender_id_lo) *out_sender_id_lo = (uint64_t)hdr.src_id;
+    uint8_t count = buf[20];
+    uint16_t off = 21;
+    uint8_t read_n = 0;
+    for (uint8_t i = 0; i < count; i++) {
+        if ((uint16_t)(off + 17) > buf_len) return -1;
+        uint64_t hi = 0, lo = 0;
+        for (int b = 0; b < 8; b++) hi = (hi << 8) | buf[off++];
+        for (int b = 0; b < 8; b++) lo = (lo << 8) | buf[off++];
+        uint8_t al = buf[off++];
+        if ((al != 6 && al != 18) || (uint16_t)(off + al + 2) > buf_len) return -1;
+        if (read_n < max_peers) {
+            out_peers[read_n].holo_id.hi = hi;
+            out_peers[read_n].holo_id.lo = lo;
+            memset(out_peers[read_n].addr, 0, ADAPTX_ADDR_SIZE);
+            memcpy(out_peers[read_n].addr, buf + off, al);
+            out_peers[read_n].addr_len = al;
+            out_peers[read_n].flags = buf[off + al];
+            out_peers[read_n].rtt_q = buf[off + al + 1];
+            read_n++;
+        }
+        off = (uint16_t)(off + al + 2);
     }
     return (int32_t)read_n;
 }

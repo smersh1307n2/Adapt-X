@@ -31,7 +31,7 @@ int main(void) {
 
     /* 2. Verify FIND_NODE_RSP with real IPv4:port endpoints (no poisoning!) */
     adaptx_neighbor_t entries[12];
-    uint8_t addrs[12][6];
+    uint8_t addrs[12][ADAPTX_ADDR_SIZE];
     uint8_t alens[12];
     memset(entries, 0, sizeof(entries));
     for (int i = 0; i < 12; i++) {
@@ -51,7 +51,7 @@ int main(void) {
 
     adaptx_holo_t rtarget = {0, 0};
     adaptx_neighbor_t rentries[16];
-    uint8_t raddrs[16][6];
+    uint8_t raddrs[16][ADAPTX_ADDR_SIZE];
     uint8_t ralens[16];
     uint8_t rcount = 0;
     int32_t rlen = adaptx_wire_read_find_node_rsp_addrs(

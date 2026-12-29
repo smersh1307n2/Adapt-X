@@ -41,6 +41,7 @@
 #define ADAPTX_PKT_FLAG_VNET      0x80 /* FIND_NODE req/rsp carries vnet_id */
 #define ADAPTX_PKT_FLAG_NODE_ID   0x40 /* ROUTE: dst_node_id(8B LE) follows final_dst_holo(16B) */
 #define ADAPTX_PKT_FLAG_GATHER_WANT 0x20 /* reserved phase 1b: BROADCAST sender requests member subset reply */
+#define ADAPTX_PKT_FLAG_COMPACT_V6 0x08 /* v12: dual-stack compact FIND_NODE_RSP (25B v4 / 37B v6) */
 #define ADAPTX_PKT_FLAG_WITH_ADDRS 0x10 /* FIND_NODE_RSP entries carry 6B IPv4:port endpoint (38B/entry) */
 #define ADAPTX_PKT_FLAG_COMPACT    0x20 /* v9c: 24B/peer compact FIND_NODE_RSP (20 peers in 501B) */
 
@@ -67,7 +68,9 @@ static inline uint8_t adaptx_dc_cap_flags(uint8_t dc) {
 #ifndef ADAPTX_MAX_PACKET
 #define ADAPTX_MAX_PACKET      512    /* Max UDP payload — overridden by adapt_x_config.h */
 #endif
-#define ADAPTX_ADDR_SIZE       6      /* IPv4(4) + Port(2) */
+#ifndef ADAPTX_ADDR_SIZE
+#define ADAPTX_ADDR_SIZE       18     /* IPv6(16) + Port(2); 6B for IPv4 */
+#endif
 /* ADAPTX_BLOOM_BITS is defined below after adaptx_bloom_t is selected */
 
 /* === Hub avoidance === */
@@ -1107,13 +1110,21 @@ void    adaptx_lookup_mark_failed(adaptx_lookup_t* lkp, uint8_t idx);
 void    adaptx_lookup_mark_queried_id(adaptx_lookup_t* lkp, uint64_t node_id_lo);
 void    adaptx_lookup_mark_failed_id(adaptx_lookup_t* lkp, uint64_t node_id_lo);
 
-/* ── v9c: Compact 24B FIND_NODE_RSP (20 peers @ MTU 512B, +67% density) ── */
+/* ── v9c/v12: Compact FIND_NODE_RSP (24B IPv4 legacy + dual-stack IPv4/IPv6 tagged) ── */
 typedef struct {
     adaptx_holo_t holo_id;
     uint8_t       addr[6];   /* IPv4[4] + port_BE[2] */
     uint8_t       flags;
     uint8_t       rtt_q;     /* RTT quantized in 4ms units (0..1020ms) */
 } adaptx_compact_peer_t;
+
+typedef struct {
+    adaptx_holo_t holo_id;
+    uint8_t       addr[ADAPTX_ADDR_SIZE]; /* 6B IPv4:port or 18B IPv6:port */
+    uint8_t       addr_len;
+    uint8_t       flags;
+    uint8_t       rtt_q;
+} adaptx_compact_peer_ds_t;
 
 int32_t adaptx_wire_write_find_node_rsp_compact(uint8_t* buf, uint16_t buf_len,
                                                 uint64_t sender_id_lo,
@@ -1123,14 +1134,23 @@ int32_t adaptx_wire_read_find_node_rsp_compact(const uint8_t* buf, uint16_t buf_
                                                uint64_t* out_sender_id_lo,
                                                adaptx_compact_peer_t* out_peers,
                                                uint8_t max_peers);
+int32_t adaptx_wire_write_find_node_rsp_compact_ds(uint8_t* buf, uint16_t buf_len,
+                                                   uint64_t sender_id_lo,
+                                                   const adaptx_compact_peer_ds_t* peers,
+                                                   uint8_t count);
+int32_t adaptx_wire_read_find_node_rsp_compact_ds(const uint8_t* buf, uint16_t buf_len,
+                                                  uint64_t* out_sender_id_lo,
+                                                  adaptx_compact_peer_ds_t* out_peers,
+                                                  uint8_t max_peers);
 
-/* ── v9c: Direct Shortcut Cache (1-hop fast path for repeat ESP32 peers) ── */
+/* ── v9c/v12: Direct Shortcut Cache (dual-stack 1-hop fast path for repeat peers) ── */
 #define ADAPTX_SHORTCUT_SLOTS 8
 #define ADAPTX_SHORTCUT_TTL_S 120
 
 typedef struct {
     adaptx_holo_t dst_holo;
-    uint8_t       addr[6];
+    uint8_t       addr[ADAPTX_ADDR_SIZE];
+    uint8_t       addr_len;
     uint16_t      rtt_ms;
     uint16_t      last_ok_sec;
     uint8_t       valid;
@@ -1146,16 +1166,21 @@ typedef struct {
 void    adaptx_shortcut_init(adaptx_shortcut_cache_t* c);
 void    adaptx_shortcut_put(adaptx_shortcut_cache_t* c, adaptx_holo_t dst,
                             const uint8_t addr[6], uint16_t rtt_ms, uint16_t now_sec);
+void    adaptx_shortcut_put_ex(adaptx_shortcut_cache_t* c, adaptx_holo_t dst,
+                               const uint8_t* addr, uint8_t addr_len,
+                               uint16_t rtt_ms, uint16_t now_sec);
 int32_t adaptx_shortcut_get(adaptx_shortcut_cache_t* c, adaptx_holo_t dst,
                             uint16_t now_sec, uint8_t out_addr[6]);
+int32_t adaptx_shortcut_get_ex(adaptx_shortcut_cache_t* c, adaptx_holo_t dst,
+                               uint16_t now_sec, uint8_t* out_addr, uint8_t* out_len);
 void    adaptx_shortcut_invalidate(adaptx_shortcut_cache_t* c, adaptx_holo_t dst);
 
-/* ── v10: Zero-heap anti-Sybil (/24), rate-limit (64B) & stateless cookie ── */
+/* ── v10/v12: Dual-stack address helpers, anti-Sybil (/24 & /64), RL (128B) & cookie ── */
 typedef struct {
-    uint8_t  ip4[4];
+    uint64_t ip_hash;        /* FNV-1a 64-bit hash of IPv4(4) or IPv6(16), port excluded */
     uint16_t window_start_s;
     uint8_t  count;
-    uint8_t  used;
+    uint8_t  ip_len_used;    /* 0=unused, 4=IPv4, 16=IPv6 */
 } adaptx_find_rl_entry_t;
 
 typedef struct {
@@ -1163,14 +1188,33 @@ typedef struct {
 } adaptx_find_rl_t;
 
 uint8_t adaptx_ip4_is_lan(const uint8_t ip4[4]);
+uint8_t adaptx_ip6_is_lan(const uint8_t ip6[16]);
+uint8_t adaptx_addr_is_v4_mapped(const uint8_t* addr, uint8_t addr_len);
+void    adaptx_addr_normalize(uint8_t* addr, uint8_t* addr_len);
+uint8_t adaptx_addr_is_lan(const uint8_t* addr, uint8_t addr_len);
+uint8_t adaptx_addr_eq(const uint8_t* a, uint8_t al, const uint8_t* b, uint8_t bl);
+uint8_t adaptx_addr_same_subnet(const uint8_t* a, uint8_t al, const uint8_t* b, uint8_t bl);
+uint8_t adaptx_addr_is_valid(uint8_t addr_len);
 uint8_t adaptx_rate_limit_check(adaptx_find_rl_t* rl, const uint8_t ip4[4], uint32_t now_ms);
+uint8_t adaptx_rate_limit_check_addr(adaptx_find_rl_t* rl, const uint8_t* addr, uint8_t addr_len, uint32_t now_ms);
 void    adaptx_cookie_make(uint32_t secret, const uint8_t ip4[4], uint16_t port_be,
                            uint32_t time_bucket, uint8_t out_cookie[8]);
 uint8_t adaptx_cookie_verify(uint32_t secret, const uint8_t ip4[4], uint16_t port_be,
                              uint32_t now_bucket, const uint8_t cookie[8]);
+void    adaptx_cookie_make_addr(uint32_t secret, const uint8_t* addr, uint8_t addr_len,
+                                uint32_t time_bucket, uint8_t out_cookie[8]);
+uint8_t adaptx_cookie_verify_addr(uint32_t secret, const uint8_t* addr, uint8_t addr_len,
+                                  uint32_t now_bucket, const uint8_t cookie[8]);
+uint8_t adaptx_node_check_subnet(adaptx_node_t* node, const uint8_t* addr, uint8_t addr_len);
 uint8_t adaptx_node_check_subnet24(adaptx_node_t* node, const uint8_t* addr, uint8_t addr_len);
 int32_t adaptx_node_shortcut_get(adaptx_node_t* node, adaptx_holo_t dst,
                                  uint32_t now_ms, uint8_t out_addr[6]);
+int32_t adaptx_node_shortcut_get_ex(adaptx_node_t* node, adaptx_holo_t dst,
+                                    uint32_t now_ms, uint8_t* out_addr, uint8_t* out_len);
+void    adaptx_node_make_cookie_addr(const adaptx_node_t* node, const uint8_t* addr,
+                                     uint8_t addr_len, uint32_t now_ms, uint8_t out_cookie[8]);
+uint8_t adaptx_node_verify_cookie_addr(const adaptx_node_t* node, const uint8_t* addr,
+                                       uint8_t addr_len, uint32_t now_ms, const uint8_t cookie[8]);
 uint32_t adaptx_node_get_dedup_drops(const adaptx_node_t* node);
 void    adaptx_node_get_security_stats(const adaptx_node_t* node,
                                        uint32_t* out_sybil_drops,

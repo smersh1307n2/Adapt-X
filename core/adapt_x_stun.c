@@ -69,6 +69,17 @@ int32_t adaptx_stun_parse_binding_response(const uint8_t* buf, uint16_t len, uin
                 out_addr[5] = (uint8_t)(port & 0xFF);
                 *out_len = 6;
                 return 0;
+            } else if (family == 0x02 && attr_len >= 20 && ADAPTX_ENABLE_IPV6) {
+                /* RFC 5389 IPv6: XOR first 4B with magic cookie, next 12B with txn_id */
+                for (int i = 0; i < 16; i++) {
+                    uint8_t b = buf[off + 4 + i];
+                    if (attr_type == STUN_ATTR_XOR_MAPPED_ADDRESS) b ^= buf[4 + i];
+                    out_addr[i] = b;
+                }
+                out_addr[16] = (uint8_t)(port >> 8);
+                out_addr[17] = (uint8_t)(port & 0xFF);
+                *out_len = 18;
+                return 0;
             }
         }
         off += (uint16_t)((attr_len + 3) & ~3); /* 32-bit padding */

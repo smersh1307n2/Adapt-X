@@ -97,7 +97,7 @@ int main(void) {
         /* Verify bounded 8-slot table handles >8 distinct IPs without heap or overflow */
         adaptx_find_rl_t rl;
         memset(&rl, 0, sizeof(rl));
-        assert(sizeof(rl) == 64);
+        assert(sizeof(rl) == 128); /* v12 dual-stack: 8x16B */
         for (int ip = 1; ip <= 12; ip++) {
             uint8_t ip4[4] = { 198, 51, 100, (uint8_t)ip };
             assert(adaptx_rate_limit_check(&rl, ip4, 1000) == 1);

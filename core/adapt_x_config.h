@@ -110,17 +110,28 @@
 /* =========================================================
  * Common constants (same on all platforms)
  * ========================================================= */
+/* v12: Dual-stack IPv4/IPv6 support (enabled by default; -DADAPTX_ENABLE_IPV6=0 for IPv4-only) */
+#ifndef ADAPTX_ENABLE_IPV6
+#define ADAPTX_ENABLE_IPV6            1
+#endif
+#define ADAPTX_ADDR_SIZE_V4           6    /* IPv4(4) + Port_BE(2) */
+#define ADAPTX_ADDR_SIZE_V6           18   /* IPv6(16) + Port_BE(2) */
+#if ADAPTX_ENABLE_IPV6
+#define ADAPTX_ADDR_SIZE              18
+#else
 #define ADAPTX_ADDR_SIZE              6
+#endif
 #define ADAPTX_K_ANCHORS              3
 #define ADAPTX_HEADER_SIZE            20
 #define ADAPTX_NEIGHBOR_WIRE_SIZE_CFG 32
-#define ADAPTX_NEIGHBOR_WIRE_EXT_SIZE 38  /* 32B neighbor + 6B IPv4:port */
+#define ADAPTX_NEIGHBOR_WIRE_EXT_SIZE 38  /* legacy 32B neighbor + 6B IPv4:port */
 #define ADAPTX_CLOSE_SLOTS              12 /* v9c: guaranteed closest-to-self neighborhood */
-/* v10: Zero-heap anti-Sybil & anti-amplification guards */
-#define ADAPTX_MAX_PER_SUBNET24         2    /* max public peers from same /24 (RFC1918 LAN exempt) */
-#define ADAPTX_FIND_RL_SLOTS            8    /* 8x8B = 64B static RAM */
+/* v10/v12: Zero-heap anti-Sybil (/24 IPv4, /64 IPv6) & anti-amplification guards */
+#define ADAPTX_MAX_PER_SUBNET24         2    /* max public IPv4 peers from same /24 (LAN exempt) */
+#define ADAPTX_MAX_PER_SUBNET64         2    /* max public IPv6 peers from same /64 (LAN/ULA/LL exempt) */
+#define ADAPTX_FIND_RL_SLOTS            8    /* v12: 8x16B = 128B dual-stack rate limiter */
 #define ADAPTX_FIND_RL_WINDOW_MS        2000 /* sliding 2-second window */
-#define ADAPTX_FIND_RL_MAX_REQ          4    /* max FIND_NODE_RSP per IPv4 per window */
+#define ADAPTX_FIND_RL_MAX_REQ          4    /* max FIND_NODE_RSP per IP per window */
 #define ADAPTX_ROUTE_DEDUP_SLOTS        8    /* v10b: 8x8B = 64B dedup ring for safe retx */
 #define ADAPTX_NEIGHBOR_WIRE_COMPACT_SIZE 24 /* v9c: 16B holo + 6B IPv4:port + 1B flags + 1B rtt_q */
 #define ADAPTX_HOLOID_DRIFT_MS        60000
