@@ -471,15 +471,6 @@ void adaptx_tracker_set_paused(bool paused)
     portEXIT_CRITICAL(&s_tracker_mux);
 }
 
-void adaptx_tracker_update_endpoint(const uint8_t stun_endpoint[6])
-{
-    if (!stun_endpoint) return;
-    portENTER_CRITICAL(&s_tracker_mux);
-    if (!s_endpoint_ready || memcmp(s_stun_endpoint, stun_endpoint, 6) != 0)
-        memcpy(s_stun_endpoint, stun_endpoint, 6);
-    s_endpoint_ready = true;
-    portEXIT_CRITICAL(&s_tracker_mux);
-}
 
 #else
 
@@ -501,9 +492,5 @@ void adaptx_tracker_set_paused(bool paused)
     (void)paused;
 }
 
-void adaptx_tracker_update_endpoint(const uint8_t stun_endpoint[6])
-{
-    (void)stun_endpoint;
-}
 
 #endif
