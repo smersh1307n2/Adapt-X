@@ -1,0 +1,95 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-FileCopyrightText: Copyright (c) 2026 Smersh
+
+name: Adapt-X CI
+
+on:
+  push:
+    branches: [ main, "work/**", "ci/**" ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: adaptx-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core-tests:
+    name: C core + .NET tests (Ubuntu)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install WASM compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld
+
+      - name: Setup .NET 9
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 9.0.x
+
+      - name: Show toolchain
+        run: |
+          dotnet --info
+          clang --version
+          wasm-ld --version
+
+      - name: Restore tests
+        run: dotnet restore tests/AdaptX.Tests/AdaptX.Tests.csproj
+
+      - name: Run tests
+        run: dotnet test tests/AdaptX.Tests/AdaptX.Tests.csproj --no-restore --configuration Release --logger "trx;LogFileName=adaptx-tests.trx"
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: adaptx-test-results
+          path: |
+            tests/AdaptX.Tests/TestResults/*.trx
+            **/adapt_x_core.wasm
+          if-no-files-found: warn
+          retention-days: 14
+
+  managed-build:
+    name: .NET solution build (Ubuntu)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install WASM compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld
+
+      - name: Setup .NET 9
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 9.0.x
+
+      - name: Restore solution
+        run: dotnet restore AdaptX.sln
+
+      - name: Build solution
+        run: dotnet build AdaptX.sln --no-restore --configuration Release
+
+      - name: Upload build outputs
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: adaptx-managed-build
+          path: |
+            src/**/bin/Release/
+            src/AdaptX.Core/adapt_x_core.wasm
+          if-no-files-found: warn
+          retention-days: 7
