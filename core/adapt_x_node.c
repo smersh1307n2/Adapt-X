@@ -2835,6 +2835,22 @@ void adaptx_on_receive(adaptx_node_t* node,
     }
 }
 
+/* Remove a neighbor and keep every parallel per-neighbor array aligned.
+ * adaptx_nb_remove() compacts only the topology table; callers at node level
+ * must compact addresses and peer bloom filters in the same operation. */
+static void node_nb_remove(adaptx_node_t* node, uint8_t idx) {
+    if (!node || idx >= node->neighbors.count) return;
+    adaptx_nb_remove(&node->neighbors, idx);
+    for (uint8_t i = idx; i < node->neighbors.count; i++) {
+        memcpy(node->nb_addrs[i], node->nb_addrs[i + 1], ADAPTX_ADDR_SIZE);
+        node->nb_addr_lens[i] = node->nb_addr_lens[i + 1];
+        node->nb_blooms[i] = node->nb_blooms[i + 1];
+    }
+    memset(node->nb_addrs[node->neighbors.count], 0, ADAPTX_ADDR_SIZE);
+    node->nb_addr_lens[node->neighbors.count] = 0;
+    node->nb_blooms[node->neighbors.count] = (adaptx_bloom_t){0};
+}
+
 /* ═══════════════════════════════════════════
  * Tick — periodic maintenance
  * ═══════════════════════════════════════════ */
@@ -2963,11 +2979,9 @@ void adaptx_tick(adaptx_node_t* node, uint32_t now_ms) {
 
         /* Ping up to 3 neighbors per interval (round-robin) */
         if (node->neighbors.count > 0) {
-            uint8_t start = (uint8_t)((now_ms / ADAPTX_PING_INTERVAL_MS * 3) % node->neighbors.count);
-            uint8_t count = node->neighbors.count < 3 ? node->neighbors.count : 3;
-
-            for (uint8_t p = 0; p < count; p++) {
-                uint8_t ping_idx = (start + p) % node->neighbors.count;
+            /* ESP32's neighbor table is small (12 entries): ping every
+             * directly reachable neighbor in one 10-second interval. */
+            for (uint8_t ping_idx = 0; ping_idx < node->neighbors.count; ping_idx++) {
 
                 if (node->nb_addr_lens[ping_idx] > 0) {
                     uint8_t buf[64];
@@ -3083,20 +3097,19 @@ void adaptx_tick(adaptx_node_t* node, uint32_t now_ms) {
                 else age = (65535 - ls) + now_sec + 1;
                 if (age > 20) {
                     /* Ghost — never responded, clean up */
-                    adaptx_nb_remove(&node->neighbors, (uint8_t)gi);
-                    /* Shift addr and bloom arrays to match */
-                    for (uint8_t si = (uint8_t)gi; si < node->neighbors.count; si++) {
-                        memcpy(node->nb_addrs[si], node->nb_addrs[si + 1], ADAPTX_ADDR_SIZE);
-                        node->nb_addr_lens[si] = node->nb_addr_lens[si + 1];
-                        node->nb_blooms[si]    = node->nb_blooms[si + 1];
-                    }
-                    node->nb_addr_lens[node->neighbors.count] = 0;
-                    node->nb_blooms[node->neighbors.count]    = (adaptx_bloom_t){0};
+                    node_nb_remove(node, (uint8_t)gi);
                 }
             }
         }
 
-        adaptx_nb_expire(&node->neighbors, now_sec, ADAPTX_EXPIRE_TIMEOUT_SEC);
+        /* Expire through the node-level remover so address and bloom arrays
+         * cannot become detached from their neighbor entries. Iterate backward
+         * because each removal compacts the remaining table. */
+        for (int ei = (int)node->neighbors.count - 1; ei >= 0; ei--) {
+            uint16_t age = (uint16_t)(now_sec - node->neighbors.entries[ei].last_seen);
+            if (age > ADAPTX_EXPIRE_TIMEOUT_SEC)
+                node_nb_remove(node, (uint8_t)ei);
+        }
         adaptx_chord_update_successor(&node->neighbors);
     }
 
