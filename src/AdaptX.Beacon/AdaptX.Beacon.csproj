@@ -1,0 +1,39 @@
+<!--
+SPDX-License-Identifier: AGPL-3.0-or-later
+SPDX-FileCopyrightText: Copyright (c) 2026 Smersh
+-->
+
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <CopyRetryCount>0</CopyRetryCount>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\AdaptX.Net\AdaptX.Net.csproj" />
+  </ItemGroup>
+
+  <!-- Copy wasmtime native DLL to app root and register for publish -->
+  <Target Name="OptimizeOutput" AfterTargets="Build" DependsOnTargets="ResolveAssemblyReferences">
+    <Copy SourceFiles="$(OutDir)\runtimes\win-x64\native\wasmtime.dll"
+          DestinationFiles="$(OutDir)\wasmtime.dll"
+          Condition="Exists('$(OutDir)\runtimes\win-x64\native\wasmtime.dll') AND !Exists('$(OutDir)\wasmtime.dll')" />
+    <!-- Register copied wasmtime.dll so dotnet publish picks it up -->
+    <ItemGroup Condition="Exists('$(OutDir)\wasmtime.dll')">
+      <Content Include="$(OutDir)\wasmtime.dll" Link="wasmtime.dll">
+        <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+        <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+      </Content>
+    </ItemGroup>
+    <!-- Strip non-Windows native DLLs (~30 MB saved) -->
+    <RemoveDir Directories="$(OutDir)\runtimes\linux-arm64"  Condition="Exists('$(OutDir)\runtimes\linux-arm64')" />
+    <RemoveDir Directories="$(OutDir)\runtimes\linux-x64"    Condition="Exists('$(OutDir)\runtimes\linux-x64')" />
+    <RemoveDir Directories="$(OutDir)\runtimes\osx-arm64"    Condition="Exists('$(OutDir)\runtimes\osx-arm64')" />
+    <RemoveDir Directories="$(OutDir)\runtimes\osx-x64"      Condition="Exists('$(OutDir)\runtimes\osx-x64')" />
+    <RemoveDir Directories="$(OutDir)\runtimes\win-arm64"    Condition="Exists('$(OutDir)\runtimes\win-arm64')" />
+  </Target>
+
+</Project>

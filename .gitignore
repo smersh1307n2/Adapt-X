@@ -1,0 +1,65 @@
+# .NET
+**/bin/
+**/obj/
+.vs/
+TestResults/
+*.user
+*.suo
+
+# ESP-IDF / CMake generated output
+**/build/
+**/build-*/
+**/managed_components/
+**/sdkconfig
+**/sdkconfig.c3
+**/dependencies.lock
+CMakeFiles/
+CMakeCache.txt
+compile_commands.json
+*.elf
+*.map
+*.a
+*.o
+*.obj
+*.d
+*.ninja
+.ninja_*
+config.env
+*.bin
+*.wasm
+*.flash
+*.pyc
+__pycache__/
+
+# Compiled outputs and logs
+*.exe
+*.dll
+*.pdb
+*.log
+*.zip
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+**/secrets/
+**/*secret*
+**/*credentials*
+**/*private-key*
+**/*token*.txt
+
+# Local deployment output, backups and scratch files
+/beacon-deploy/
+/beacon-deploy-backup-*/
+/beacon-deploy.zip
+**/publish*/
+**/_DELETE_/
+/1.txt
+/asx.txt
+/Сборка.txt
+/apply_headers.ps1
+/test-run.log
+
+# Editor / OS
+.DS_Store
+Thumbs.db

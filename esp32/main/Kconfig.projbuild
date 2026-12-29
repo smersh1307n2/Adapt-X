@@ -1,0 +1,82 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-FileCopyrightText: Copyright (c) 2026 Smersh
+
+menu "ADAPT-X Node Configuration"
+
+config ADAPTX_WIFI_SSID
+    string "Wi-Fi SSID"
+    default ""
+    help
+        SSID of the Wi-Fi access point this node joins. Required.
+
+config ADAPTX_WIFI_PASS
+    string "Wi-Fi password"
+    default ""
+    help
+        WPA2 passphrase (8-63 characters), or empty for an open network.
+
+config ADAPTX_UDP_PORT
+    int "ADAPT-X UDP listen port"
+    range 1 65535
+    default 9000
+
+config ADAPTX_SEED_IP
+    string "Bootstrap seed IPv4 address"
+    default ""
+    help
+        Optional IPv4 address of an existing ADAPT-X node. Leave empty for
+        the first node in a new network; other nodes should point to it.
+
+config ADAPTX_SEED_PORT
+    int "Bootstrap seed UDP port"
+    range 1 65535
+    default 9000
+
+config ADAPTX_LAN_DISCOVERY
+    bool "Enable LAN multicast discovery"
+    default y
+
+config ADAPTX_LAN_MULTICAST_ADDRESS
+    string "LAN discovery multicast IPv4 address"
+    default "239.255.0.1"
+
+config ADAPTX_LAN_MULTICAST_PORT
+    int "LAN discovery multicast port"
+    range 1024 65535
+    default 48000
+
+config ADAPTX_LAN_BEACON_INTERVAL_MS
+    int "LAN beacon interval (ms)"
+    range 250 60000
+    default 2000
+
+config ADAPTX_STUN_SERVER_IP
+    string "STUN server IPv4 address"
+    default "162.159.207.1"
+    help
+        Cloudflare STUN IPv4 endpoint. The resulting mapped UDP endpoint is
+        announced to the BitTorrent tracker without changing its port.
+
+config ADAPTX_STUN_SERVER_PORT
+    int "STUN server UDP port"
+    range 1 65535
+    default 3478
+
+config ADAPTX_TRACKER_ENABLE
+    bool "Enable BitTorrent tracker bootstrap"
+    default y
+    help
+        Announce the STUN-derived public UDP endpoint to an HTTPS BitTorrent
+        tracker and add discovered peer endpoints as normal AdaptX seeds.
+
+config ADAPTX_TRACKER_URL
+    string "BitTorrent HTTPS announce URL"
+    default "https://tracker.aburaya.live:443/announce"
+
+config ADAPTX_TRACKER_SWARM_ID
+    string "AdaptX tracker network ID"
+    default "adaptx-public-v1"
+    help
+        Must be identical on all nodes that should discover one another.
+
+endmenu
