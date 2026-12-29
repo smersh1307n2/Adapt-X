@@ -121,9 +121,13 @@ static bool test_esp32_neighbor_churn(void) {
         return false;
     }
 
-    adaptx_neighbor_table_t table;
+    /* Keep the large ESP32-profile fixture out of the 8 KiB main-task stack.
+       The neighbor table alone is >1.5 KiB at 48 entries; ids add another
+       768 bytes. Static storage is safe here because this test is serial and
+       adaptx_nb_init() resets the complete table before every run. */
+    static adaptx_neighbor_table_t table;
+    static adaptx_holo_t ids[ADAPTX_MAX_NEIGHBORS];
     adaptx_nb_init(&table, 0);
-    adaptx_holo_t ids[ADAPTX_MAX_NEIGHBORS];
     for (uint8_t i = 0; i < ADAPTX_MAX_NEIGHBORS; ++i) {
         ids[i].lo = 0x100000000ULL + (uint64_t)i * 0x10001ULL;
         ids[i].hi = 0xABCDEF0000000000ULL + i;
