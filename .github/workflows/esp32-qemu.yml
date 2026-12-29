@@ -74,6 +74,16 @@ jobs:
             --offline-core-only \
             --timeout 180 2>&1 | tee "qemu-${{ matrix.target }}.log"
 
+      - name: Upload QEMU ELF and map for symbolization
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-debug-${{ matrix.target }}
+          path: |
+            esp32/qemu/build-ci-${{ matrix.target }}/adaptx_qemu.elf
+            esp32/qemu/build-ci-${{ matrix.target }}/adaptx_qemu.map
+          if-no-files-found: warn
+          retention-days: 14
       - name: Upload QEMU UART logs
         if: always()
         uses: actions/upload-artifact@v4
