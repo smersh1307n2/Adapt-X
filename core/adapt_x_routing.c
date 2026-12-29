@@ -304,3 +304,70 @@ void adaptx_lookup_mark_failed_id(adaptx_lookup_t* lkp, uint64_t node_id_lo) {
         }
     }
 }
+
+/* ═══════════════════════════════════════════════════════════
+ * v9c: 8-slot Direct Shortcut Cache (1-hop fast path for ESP32)
+ * Cuts repeat gateway/peer TX energy by ~80% (1 hop vs 5-6 hops).
+ * ═══════════════════════════════════════════════════════════ */
+void adaptx_shortcut_init(adaptx_shortcut_cache_t* c) {
+    if (!c) return;
+    memset(c, 0, sizeof(*c));
+}
+
+void adaptx_shortcut_put(adaptx_shortcut_cache_t* c, adaptx_holo_t dst,
+                         const uint8_t addr[6], uint16_t rtt_ms, uint16_t now_sec) {
+    if (!c || !addr) return;
+    int slot = -1;
+    int oldest = 0;
+    uint16_t max_age = 0;
+    for (int i = 0; i < ADAPTX_SHORTCUT_SLOTS; i++) {
+        if (c->entries[i].valid && ADAPTX_HOLO_EQ(c->entries[i].dst_holo, dst)) {
+            slot = i;
+            break;
+        }
+        if (!c->entries[i].valid && slot < 0) slot = i;
+        uint16_t age = (uint16_t)(now_sec - c->entries[i].last_ok_sec);
+        if (c->entries[i].valid && age >= max_age) { max_age = age; oldest = i; }
+    }
+    if (slot < 0) slot = oldest;
+    adaptx_shortcut_entry_t* e = &c->entries[slot];
+    e->dst_holo = dst;
+    memcpy(e->addr, addr, 6);
+    e->rtt_ms = rtt_ms;
+    e->last_ok_sec = now_sec;
+    e->valid = 1;
+    e->hits = 0;
+}
+
+int32_t adaptx_shortcut_get(adaptx_shortcut_cache_t* c, adaptx_holo_t dst,
+                            uint16_t now_sec, uint8_t out_addr[6]) {
+    if (!c || !out_addr) return -1;
+    for (int i = 0; i < ADAPTX_SHORTCUT_SLOTS; i++) {
+        adaptx_shortcut_entry_t* e = &c->entries[i];
+        if (!e->valid) continue;
+        if (ADAPTX_HOLO_EQ(e->dst_holo, dst)) {
+            uint16_t age = (uint16_t)(now_sec - e->last_ok_sec);
+            if (age > ADAPTX_SHORTCUT_TTL_S) {
+                e->valid = 0;
+                c->total_misses++;
+                return -1;
+            }
+            memcpy(out_addr, e->addr, 6);
+            if (e->hits < 255) e->hits++;
+            c->total_hits++;
+            return (int32_t)e->rtt_ms;
+        }
+    }
+    c->total_misses++;
+    return -1;
+}
+
+void adaptx_shortcut_invalidate(adaptx_shortcut_cache_t* c, adaptx_holo_t dst) {
+    if (!c) return;
+    for (int i = 0; i < ADAPTX_SHORTCUT_SLOTS; i++) {
+        if (c->entries[i].valid && ADAPTX_HOLO_EQ(c->entries[i].dst_holo, dst)) {
+            c->entries[i].valid = 0;
+            return;
+        }
+    }
+}

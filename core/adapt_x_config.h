@@ -33,7 +33,7 @@
    * - DATA_OUTBOX=8 saves >4 KB RAM vs legacy 32x265B while keeping MTU parity
    * - MAX_HOT_PEERS=10 caps active NAT/Wi-Fi keepalives; rest stay warm in cache */
   #define ADAPTX_MAX_PACKET             512
-  #define ADAPTX_MAX_NEIGHBORS           32
+  #define ADAPTX_MAX_NEIGHBORS           48
   #define ADAPTX_MAX_HOT_PEERS           10
   #define ADAPTX_CHORD_BITS              128
   #define ADAPTX_NODE_MAP_SIZE           32
@@ -42,14 +42,14 @@
   #define ADAPTX_OUTBOX_SIZE             8
   #define ADAPTX_INBOX_SIZE              4
   #define ADAPTX_CTRL_OUTBOX_SIZE        12
-  #define ADAPTX_DATA_OUTBOX_SIZE        8
+  #define ADAPTX_DATA_OUTBOX_SIZE        6
   #define ADAPTX_MAX_VNETS               1
   #define ADAPTX_MAX_VNET_MEMBERS        8
   #define ADAPTX_VNET_SEEN_SIZE          4
   #define ADAPTX_VNET_TX_QUEUE           1
   #define ADAPTX_VNET_TX_SENTLOG         8
   #define ADAPTX_VNET_RELAY_LIMIT        8
-  #define ADAPTX_MAX_SEEDS               30
+  #define ADAPTX_MAX_SEEDS               16
   #define ADAPTX_MAX_TTL                 64
   #define ADAPTX_BLOOM_BITS              128
   #define ADAPTX_HOLOID_JITTER_MS        200
@@ -115,12 +115,15 @@
 #define ADAPTX_HEADER_SIZE            20
 #define ADAPTX_NEIGHBOR_WIRE_SIZE_CFG 32
 #define ADAPTX_NEIGHBOR_WIRE_EXT_SIZE 38  /* 32B neighbor + 6B IPv4:port */
+#define ADAPTX_CLOSE_SLOTS              12 /* v9c: guaranteed closest-to-self neighborhood */
+#define ADAPTX_NEIGHBOR_WIRE_COMPACT_SIZE 24 /* v9c: 16B holo + 6B IPv4:port + 1B flags + 1B rtt_q */
 #define ADAPTX_HOLOID_DRIFT_MS        60000
 #define ADAPTX_HOLOID_DRIFT_PCT       15
 #define ADAPTX_REFERRAL_GRACE_SEC     30
 #define ADAPTX_RELAY_ANCHOR_SLOTS     2
 #define ADAPTX_FIND_NODE_MAX_LEGACY   ((ADAPTX_MAX_PACKET - ADAPTX_HEADER_SIZE - 16 - 1) / ADAPTX_NEIGHBOR_WIRE_SIZE_CFG)
 #define ADAPTX_FIND_NODE_MAX_EXT      ((ADAPTX_MAX_PACKET - ADAPTX_HEADER_SIZE - 16 - 1) / ADAPTX_NEIGHBOR_WIRE_EXT_SIZE)
+#define ADAPTX_FIND_NODE_MAX_COMPACT  ((ADAPTX_MAX_PACKET - 21) / ADAPTX_NEIGHBOR_WIRE_COMPACT_SIZE)
 #define ADAPTX_CRYPTO_KEY_SIZE        32
 #define ADAPTX_CRYPTO_NONCE_SIZE      12
 #define ADAPTX_PUNCH_MAX_PEERS        4

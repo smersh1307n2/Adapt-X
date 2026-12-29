@@ -12,10 +12,16 @@
 #include <string.h>
 
 /* Static table for WASM testing (single-node context) */
+#if !defined(ADAPTX_PROFILE_ESP32) || defined(ADAPTX_ENABLE_TEST_TABLE)
 static adaptx_neighbor_table_t g_test_table;
+#endif
 
 adaptx_neighbor_table_t* adaptx_nb_get_table_ptr(void) {
+#if !defined(ADAPTX_PROFILE_ESP32) || defined(ADAPTX_ENABLE_TEST_TABLE)
     return &g_test_table;
+#else
+    return (adaptx_neighbor_table_t*)0;
+#endif
 }
 
 /* === Init === */
@@ -173,6 +179,8 @@ void adaptx_nb_remove(adaptx_neighbor_table_t* table, uint8_t idx) {
  * If all buckets are unique (ideal state): evict highest RTT+load neighbor
  * from the most populated quadrant (legacy fallback for crowded tables).
  */
+static int nb_xor_lt(adaptx_holo_t a, adaptx_holo_t b, adaptx_holo_t target);
+
 int32_t adaptx_nb_find_worst(const adaptx_neighbor_table_t* table) {
     if (table->count == 0) return -1;
 
@@ -208,6 +216,23 @@ int32_t adaptx_nb_find_worst(const adaptx_neighbor_table_t* table) {
         if (clz < 128) bucket_count[clz]++;
     }
 
+    /* v9c: Single-pass top-ADAPTX_CLOSE_SLOTS selection (avoid O(N^2) in inner loop) */
+    uint8_t close_mask[ADAPTX_MAX_NEIGHBORS];
+    memset(close_mask, 0, sizeof(close_mask));
+    {
+        uint8_t k_lim = table->count < ADAPTX_CLOSE_SLOTS ? table->count : ADAPTX_CLOSE_SLOTS;
+        for (uint8_t s = 0; s < k_lim; s++) {
+            int32_t best = -1;
+            for (uint8_t j = 0; j < table->count; j++) {
+                if (close_mask[j]) continue;
+                if (best < 0 || nb_xor_lt(table->entries[j].holo_id, table->entries[best].holo_id, ref)) {
+                    best = (int32_t)j;
+                }
+            }
+            if (best >= 0) close_mask[best] = 1;
+        }
+    }
+
     /* Two-pass eviction.
      * Pass 0 purges never-directly-observed entries first (last_seen == 0):
      * gossip ghosts must not displace live links, and evicting an unobserved
@@ -240,8 +265,12 @@ int32_t adaptx_nb_find_worst(const adaptx_neighbor_table_t* table) {
             } else {
                 uint8_t bkt = buckets[i];
 
-                /* Protect last representative of a bucket — evicting it creates a routing hole */
+                /* v9c: 2-Zone Hybrid Eviction (Express + Close neighborhood)
+                 * 1) Protect last representative of a CLZ bucket (O(log N) jumps up to 1M+ nodes).
+                 * 2) Never evict a peer in the closest ADAPTX_CLOSE_SLOTS to self_holo
+                 *    so every node remains guaranteed-reachable by its XOR neighborhood! */
                 if (bkt < 128 && bucket_count[bkt] <= 1) continue;
+                if (close_mask[i]) continue;
             }
 
             /* Eviction score: crowded bucket = strong candidate, high RTT+load = weak link */

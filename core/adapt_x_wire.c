@@ -1281,3 +1281,60 @@ int32_t adaptx_wire_read_punch_trigger(const uint8_t* buf, uint16_t buf_len,
     *addr_len = al;
     return off + al;
 }
+
+/* ═══════════════════════════════════════════════════════════
+ * v9c: Compact 24B FIND_NODE_RSP (holo[16]+ip4[4]+port[2]+flags[1]+rtt_q[1])
+ * Fits 20 peers inside 501B @ 512B MTU (+67% density vs 38B ext format).
+ * ═══════════════════════════════════════════════════════════ */
+int32_t adaptx_wire_write_find_node_rsp_compact(uint8_t* buf, uint16_t buf_len,
+                                                uint64_t sender_id_lo,
+                                                const adaptx_compact_peer_t* peers,
+                                                uint8_t count) {
+    if (!buf || (!peers && count > 0)) return -1;
+    uint16_t hdr_len = 20;
+    uint16_t need = (uint16_t)(hdr_len + 1 + (uint16_t)count * ADAPTX_NEIGHBOR_WIRE_COMPACT_SIZE);
+    if (need > buf_len || need > ADAPTX_MAX_PACKET) return -1;
+
+    int32_t h_off = adaptx_wire_write_header(buf, buf_len, ADAPTX_MSG_FIND_NODE_RSP,
+                                             ADAPTX_PKT_FLAG_COMPACT, ADAPTX_MAX_TTL, 0,
+                                             (uint32_t)(sender_id_lo & 0xFFFFFFFFu), 0);
+    if (h_off < 0) return -1;
+    hdr_len = (uint16_t)h_off;
+    buf[hdr_len] = count;
+    uint16_t off = (uint16_t)(hdr_len + 1);
+    for (uint8_t i = 0; i < count; i++) {
+        for (int b = 7; b >= 0; b--) buf[off++] = (uint8_t)((peers[i].holo_id.hi >> (b * 8)) & 0xFF);
+        for (int b = 7; b >= 0; b--) buf[off++] = (uint8_t)((peers[i].holo_id.lo >> (b * 8)) & 0xFF);
+        for (int b = 0; b < 6; b++)  buf[off++] = peers[i].addr[b];
+        buf[off++] = peers[i].flags;
+        buf[off++] = peers[i].rtt_q;
+    }
+    return (int32_t)off;
+}
+
+int32_t adaptx_wire_read_find_node_rsp_compact(const uint8_t* buf, uint16_t buf_len,
+                                               uint64_t* out_sender_id_lo,
+                                               adaptx_compact_peer_t* out_peers,
+                                               uint8_t max_peers) {
+    if (!buf || buf_len < 21 || !out_peers) return -1;
+    adaptx_packet_header_t hdr;
+    int32_t hlen = adaptx_wire_read_header(buf, buf_len, &hdr);
+    if (hlen < 0 || hdr.type != ADAPTX_MSG_FIND_NODE_RSP) return -1;
+    if (!(hdr.flags & ADAPTX_PKT_FLAG_COMPACT)) return -1;
+    if (out_sender_id_lo) *out_sender_id_lo = (uint64_t)hdr.src_id;
+    uint8_t count = buf[20];
+    if ((uint16_t)21 + (uint16_t)count * ADAPTX_NEIGHBOR_WIRE_COMPACT_SIZE > buf_len) return -1;
+    uint8_t read_n = count < max_peers ? count : max_peers;
+    uint16_t off = 21;
+    for (uint8_t i = 0; i < read_n; i++) {
+        uint64_t hi = 0, lo = 0;
+        for (int b = 0; b < 8; b++) hi = (hi << 8) | buf[off++];
+        for (int b = 0; b < 8; b++) lo = (lo << 8) | buf[off++];
+        out_peers[i].holo_id.hi = hi;
+        out_peers[i].holo_id.lo = lo;
+        for (int b = 0; b < 6; b++) out_peers[i].addr[b] = buf[off++];
+        out_peers[i].flags = buf[off++];
+        out_peers[i].rtt_q = buf[off++];
+    }
+    return (int32_t)read_n;
+}
