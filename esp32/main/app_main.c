@@ -594,7 +594,7 @@ static void adaptx_task(void* pvParameters) {
 #if LWIP_IPV6 || defined(ADAPTX_ENABLE_IPV6)
             esp_ip6_addr_t global6;
             if (s_sta_netif && esp_netif_get_ip6_global(s_sta_netif, &global6) == ESP_OK &&
-                !IP6_IS_INVALID(&global6) && !IP6_IS_LINKLOCAL(&global6)) {
+                (((const uint8_t *)global6.addr)[0] & 0xE0) == 0x20) {
                 memcpy(endpoint6, global6.addr, 16);
                 endpoint6[16] = (uint8_t)(CONFIG_ADAPTX_UDP_PORT >> 8);
                 endpoint6[17] = (uint8_t)CONFIG_ADAPTX_UDP_PORT;
