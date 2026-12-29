@@ -59,7 +59,7 @@ jobs:
           set -euo pipefail
           source "${IDF_PATH}/export.sh"
           BUILD_DIR="esp32/qemu/build-ci-${{ matrix.target }}"
-          SDKCONFIG="esp32/qemu/sdkconfig-ci-${{ matrix.target }}"
+          SDKCONFIG="$GITHUB_WORKSPACE/esp32/qemu/sdkconfig-ci-${{ matrix.target }}"
           idf.py -C esp32/qemu -B "$BUILD_DIR" -D "SDKCONFIG=$SDKCONFIG" -DADAPTX_QEMU_OFFLINE_ONLY=ON set-target "${{ matrix.target }}"
           idf.py -C esp32/qemu -B "$BUILD_DIR" -D "SDKCONFIG=$SDKCONFIG" -DADAPTX_QEMU_OFFLINE_ONLY=ON build
 
