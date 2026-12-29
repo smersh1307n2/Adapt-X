@@ -509,6 +509,7 @@ typedef struct {
 
 typedef struct {
     uint8_t  from_addr[ADAPTX_ADDR_SIZE];
+    uint8_t  from_addr_len;
     uint8_t  data[ADAPTX_MAX_PACKET];
     uint16_t data_len;
 } adaptx_delivered_t;
