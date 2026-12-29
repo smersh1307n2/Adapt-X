@@ -55,6 +55,10 @@ public sealed class WasmCore : IDisposable
     public int GetMaxPacket()
         => (int)Fn("adaptx_get_max_packet").Invoke()!;
 
+    /// <summary>Get the fixed address-field size used by C/WASM packet structs (6 for IPv4-only, 18 for dual-stack).</summary>
+    public int GetAddrSize()
+        => (int)Fn("adaptx_get_addr_size").Invoke()!;
+
     /// <summary>Get profile-dependent total OUTBOX_SIZE (ctrl + data combined).</summary>
     public int GetOutboxSize()
         => (int)Fn("adaptx_get_outbox_size").Invoke()!;
