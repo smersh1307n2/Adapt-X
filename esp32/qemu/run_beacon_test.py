@@ -189,7 +189,9 @@ def run_until_marker(command: list[str], cwd: Path, timeout_seconds: int) -> boo
                 process.wait(timeout=5)
         thread.join(timeout=1)
 
-    if passed:
+    if passed and args.offline_core_only:
+        print("PASS: QEMU completed the offline AdaptX core/wire regression tests.", flush=True)
+    elif passed:
         print("PASS: QEMU completed the real HTTPS Beacon + AdaptX relay test.", flush=True)
     elif time.monotonic() >= deadline:
         print(f"FAIL: QEMU test timed out after {timeout_seconds}s.", file=sys.stderr, flush=True)
@@ -203,6 +205,7 @@ def main() -> int:
     parser.add_argument("--target", choices=("esp32", "esp32c3"), required=True)
     parser.add_argument("--build-dir", help="Build directory; defaults to build or build-c3.")
     parser.add_argument("--qemu", help="QEMU executable path; otherwise PATH/environment is used.")
+    parser.add_argument("--offline-core-only", action="store_true", help="Expect the deterministic offline core smoke test, not the live HTTPS Beacon test.")
     parser.add_argument("--timeout", type=int, default=90, help="Seconds to wait for the pass marker.")
     args = parser.parse_args()
 
