@@ -152,6 +152,27 @@ struct adaptx_node {
     uint8_t                     sock_dynamic;                 /* 1 = using allocator, 0 = static pool */
 };
 
+/* Node-level add wrapper: adaptx_nb_add() may evict and overwrite a full-table
+ * slot. Keep address and peer-bloom metadata aligned with the new HoloID. */
+static int32_t node_nb_add(adaptx_node_t* node, adaptx_holo_t holo_id,
+                           uint64_t node_id_lo, uint16_t rtt_ema,
+                           uint8_t load, int8_t curvature,
+                           uint8_t flags, uint8_t subnet_id) {
+    if (!node) return -1;
+    int32_t existing = adaptx_nb_find(&node->neighbors, holo_id);
+    uint8_t was_full = node->neighbors.count >= ADAPTX_MAX_NEIGHBORS;
+    int32_t idx = node_nb_add(node, holo_id, node_id_lo,
+                                rtt_ema, load, curvature, flags, subnet_id);
+    if (idx >= 0 && existing < 0 && was_full) {
+        memset(node->nb_addrs[idx], 0, ADAPTX_ADDR_SIZE);
+        node->nb_addr_lens[idx] = 0;
+        node->nb_blooms[idx] = (adaptx_bloom_t){0};
+        adaptx_nb_rebuild_bloom(&node->neighbors);
+    }
+    return idx;
+}
+
+
 /* ═══════════════════════════════════════════
  * Static allocation for WASM (single node)
  * On ESP32: also static, or caller-allocated
@@ -981,7 +1002,7 @@ static void handle_ping(adaptx_node_t* node, const uint8_t* data, uint16_t len,
             int32_t existing = adaptx_nb_find(&node->neighbors, temp_holo);
             if (existing < 0) {
                 /* Truly unknown — add placeholder (will be updated by PONG) */
-                int32_t idx = adaptx_nb_add(&node->neighbors, temp_holo, sender_node_id_lo, 0, 0, 0, 0, 0);
+                int32_t idx = node_nb_add(node, temp_holo, sender_node_id_lo, 0, 0, 0, 0, 0);
                 if (idx >= 0) {
                     uint8_t al = addr_len < ADAPTX_ADDR_SIZE ? addr_len : ADAPTX_ADDR_SIZE;
                     memcpy(node->nb_addrs[idx], from_addr, al);
@@ -1184,7 +1205,7 @@ static void handle_pong(adaptx_node_t* node, const uint8_t* data, uint16_t len,
     } else {
         /* Add new */
         /* node_id_lo unknown from PONG — will be set when JOIN arrives */
-        idx = adaptx_nb_add(&node->neighbors, holo_id, sender_node_id_lo, rtt, load, 0, 0, 0);
+        idx = node_nb_add(node, holo_id, sender_node_id_lo, rtt, load, 0, 0, 0);
         if (idx >= 0) {
             uint8_t al = addr_len < ADAPTX_ADDR_SIZE ? addr_len : ADAPTX_ADDR_SIZE;
             memcpy(node->nb_addrs[idx], from_addr, al);
@@ -1213,7 +1234,7 @@ static void handle_neighbors(adaptx_node_t* node, const uint8_t* data, uint16_t 
         !ADAPTX_HOLO_EQ(entries[0].holo_id, node->holo_id)) {
         int32_t sender_idx = adaptx_nb_find(&node->neighbors, entries[0].holo_id);
         if (sender_idx < 0) {
-            sender_idx = adaptx_nb_add(&node->neighbors, entries[0].holo_id,
+            sender_idx = node_nb_add(node, entries[0].holo_id,
                                        entries[0].node_id_lo,
                                        entries[0].rtt_ema, entries[0].load,
                                        entries[0].curvature, entries[0].flags,
@@ -1239,7 +1260,7 @@ static void handle_neighbors(adaptx_node_t* node, const uint8_t* data, uint16_t 
         int32_t idx = adaptx_nb_find(&node->neighbors, entries[i].holo_id);
         if (idx < 0) {
             /* Add neighbor without address — address will be learned via direct PING/PONG */
-            idx = adaptx_nb_add(&node->neighbors, entries[i].holo_id,
+            idx = node_nb_add(node, entries[i].holo_id,
                                  entries[i].node_id_lo,
                                  entries[i].rtt_ema, entries[i].load,
                                  entries[i].curvature, entries[i].flags, entries[i].subnet_id);
@@ -1305,7 +1326,7 @@ static void vnet_note_peer_addr(adaptx_node_t* node, adaptx_holo_t holo,
     if (ADAPTX_HOLO_EQ(holo, node->holo_id)) return;
     int32_t idx = adaptx_nb_find(&node->neighbors, holo);
     if (idx < 0) {
-        idx = adaptx_nb_add(&node->neighbors, holo, 0, 0, 0, 0, 0, 0);
+        idx = node_nb_add(node, holo, 0, 0, 0, 0, 0, 0);
         if (idx < 0) return;
     }
     uint8_t al = addr_len;
@@ -2305,7 +2326,7 @@ void adaptx_on_receive(adaptx_node_t* node,
                     int32_t jidx = adaptx_nb_find(&node->neighbors, joiner_holo);
                     if (jidx < 0) {
                         /* Joiner not yet in table — add with known node_id */
-                        jidx = adaptx_nb_add(&node->neighbors, joiner_holo,
+                        jidx = node_nb_add(node, joiner_holo,
                                              joiner_nid.lo, 0, 0, 0,
                                              adaptx_dc_cap_flags(joiner_dc), 0);
                     } else {
@@ -2665,7 +2686,7 @@ void adaptx_on_receive(adaptx_node_t* node,
                     node->nb_addr_lens[idx] = al;
                 }
                 if (idx < 0) {
-                    idx = adaptx_nb_add(&node->neighbors,
+                    idx = node_nb_add(node,
                               found[i].holo_id,
                               found[i].node_id_lo,
                               found[i].rtt_ema,
