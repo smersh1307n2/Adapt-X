@@ -1497,8 +1497,8 @@ public sealed class AdaptXNode : IAsyncDisposable
 
     // Buffer layout (offsets from _wireBuf) for ADAPTX_MAX_PACKET=512:
     // g_wire_buf in WASM is 4096 bytes — all offsets below are safe.
-    // 0     - 520 : outgoing slot  (addr[6] + data[512] + len[2] + addr_len[1])
-    // 600   - 1119: delivered slot (addr[6] + data[512] + len[2])
+    // 0     - 532 : outgoing slot  (addr[18] + data[512] + len[2] + addr_len[1])
+    // Dynamic: delivered slot (addr[18] + addr_len[1] + data[512] + len[2])
     // 1200  - 1711: rx data buffer (512 bytes)
     // 1712  - 1717: rx from addr   (6 bytes)
     // 1720  - 1799: STUN request/temp (80 bytes)
@@ -1510,7 +1510,7 @@ public sealed class AdaptXNode : IAsyncDisposable
     // adaptx_outgoing_t layout (packed):
     //   data[MAX_PACKET]  @ offset 0
     //   data_len[2]       @ offset MAX_PACKET
-    //   addr[6]           @ offset MAX_PACKET + 2
+    //   addr[ADAPTX_ADDR_SIZE] @ offset 0
     //   addr_len[1]       @ offset MAX_PACKET + 8
     private const int OutgoingDataOffset    = 0; // data starts at byte 0
 
