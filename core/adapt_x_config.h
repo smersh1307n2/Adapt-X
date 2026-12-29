@@ -121,6 +121,7 @@
 #define ADAPTX_FIND_RL_SLOTS            8    /* 8x8B = 64B static RAM */
 #define ADAPTX_FIND_RL_WINDOW_MS        2000 /* sliding 2-second window */
 #define ADAPTX_FIND_RL_MAX_REQ          4    /* max FIND_NODE_RSP per IPv4 per window */
+#define ADAPTX_ROUTE_DEDUP_SLOTS        8    /* v10b: 8x8B = 64B dedup ring for safe retx */
 #define ADAPTX_NEIGHBOR_WIRE_COMPACT_SIZE 24 /* v9c: 16B holo + 6B IPv4:port + 1B flags + 1B rtt_q */
 #define ADAPTX_HOLOID_DRIFT_MS        60000
 #define ADAPTX_HOLOID_DRIFT_PCT       15

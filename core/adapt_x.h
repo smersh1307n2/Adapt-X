@@ -366,18 +366,19 @@ typedef struct {
 #define ADAPTX_RELAY_MAX_PEERS   4   /* Max simultaneous relay sessions */
 #define ADAPTX_RELAY_TTL_SEC     120 /* Relay session lifetime */
 
-/* === Retransmission & Congestion Control ===
- * Disabled: ROUTE_ACK is sent only to the previous hop, so on multi-hop paths
- * the originator never receives it and every retry would be delivered again
- * to the application. Keep off until ACK routing back to the originator
- * exists; do not claim loss-free delivery meanwhile.
+/* === Retransmission & Congestion Control (v10b) ===
+ * Bounded single-retry mode:
+ * - ADAPTX_RETX_MAX=1 keeps static RAM minimal on ESP32 (~552 B).
+ * - ADAPTX_RETX_MAX_RETRIES=1 avoids radio storms/battery drain on lossy Wi-Fi.
+ * - Multi-hop ROUTE_ACK forwarding + 8-slot FNV-1a dedup ring (64 B) prevent
+ *   duplicate application delivery when an ACK is delayed or lost.
  */
 #ifndef ADAPTX_RETX_MAX
-#define ADAPTX_RETX_MAX          0   /* Disabled — see note above */
+#define ADAPTX_RETX_MAX          1
 #endif
 #define ADAPTX_RETX_TIMEOUT_MS   1000
 #ifndef ADAPTX_RETX_MAX_RETRIES
-#define ADAPTX_RETX_MAX_RETRIES  3
+#define ADAPTX_RETX_MAX_RETRIES  1
 #endif
 #define ADAPTX_RETX_BACKOFF_MS   100
 
@@ -1166,6 +1167,7 @@ uint8_t adaptx_cookie_verify(uint32_t secret, const uint8_t ip4[4], uint16_t por
 uint8_t adaptx_node_check_subnet24(adaptx_node_t* node, const uint8_t* addr, uint8_t addr_len);
 int32_t adaptx_node_shortcut_get(adaptx_node_t* node, adaptx_holo_t dst,
                                  uint32_t now_ms, uint8_t out_addr[6]);
+uint32_t adaptx_node_get_dedup_drops(const adaptx_node_t* node);
 void    adaptx_node_get_security_stats(const adaptx_node_t* node,
                                        uint32_t* out_sybil_drops,
                                        uint32_t* out_rl_drops,

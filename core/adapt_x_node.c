@@ -150,6 +150,10 @@ struct adaptx_node {
     uint32_t                    sybil_drops;
     uint32_t                    rl_drops;
     uint32_t                    cookie_secret;
+    /* v10b: 8-slot route dedup ring (64B) for duplicate-free ADAPTX_RETX_MAX=1 */
+    uint64_t                    dedup_hashes[ADAPTX_ROUTE_DEDUP_SLOTS];
+    uint8_t                     dedup_head;
+    uint32_t                    dedup_drops;
 
     /* Socket layer — dual mode: static pool OR dynamic via platform allocator.
      * When platform.mem_alloc is set: sock_active/sock_free are linked lists
@@ -1968,6 +1972,26 @@ static void handle_route(adaptx_node_t* node, const uint8_t* data, uint16_t len,
             outbox_push_prio(node, from_addr, addr_len, ack, (uint16_t)ack_len);
         }
 
+        /* v10b: Deduplicate retried ROUTE packets (64B FNV-1a ring) AFTER sending ACK */
+        if (payload_len > 0) {
+            uint64_t dhash = 14695981039346656037ULL ^ (uint64_t)hdr.src_id;
+            for (uint16_t di = 0; di < payload_len; di++) {
+                dhash ^= (uint64_t)payload[di];
+                dhash *= 1099511628211ULL;
+            }
+            if (dhash == 0) dhash = 1;
+            uint8_t dup = 0;
+            for (uint8_t di = 0; di < ADAPTX_ROUTE_DEDUP_SLOTS; di++) {
+                if (node->dedup_hashes[di] == dhash) { dup = 1; break; }
+            }
+            if (dup) {
+                node->dedup_drops++;
+                return;
+            }
+            node->dedup_hashes[node->dedup_head] = dhash;
+            node->dedup_head = (uint8_t)((node->dedup_head + 1u) % ADAPTX_ROUTE_DEDUP_SLOTS);
+        }
+
         /* Try VNET payload first — exact match = direct delivery, not anchor */
         if (try_handle_vnet_payload(node, payload, payload_len, from_addr, addr_len, now_ms, 0, 0))
             return;
@@ -2315,9 +2339,49 @@ void adaptx_on_receive(adaptx_node_t* node,
             break;
         case ADAPTX_MSG_ROUTE_ACK: {
             /* Remove from pending queue - delivery confirmed */
+            adaptx_packet_header_t ahdr;
             adaptx_holo_t ack_dst;
-            if (adaptx_wire_read_route_ack_dst(data, len, &ack_dst) >= 0) {
+            if (adaptx_wire_read_header(data, len, &ahdr) >= 0 &&
+                adaptx_wire_read_route_ack_dst(data, len, &ack_dst) >= 0) {
                 pending_remove(node, ack_dst);
+                /* v10b: forward ROUTE_ACK back along path when addressed to another node */
+                uint32_t my_trunc = truncate_id(node->node_id);
+                if (ahdr.dst_id != 0 && ahdr.dst_id != my_trunc && ahdr.ttl > 1) {
+                    int32_t fwd_idx = -1;
+                    for (uint8_t ni = 0; ni < node->neighbors.count; ni++) {
+                        if (node->nb_addr_lens[ni] == 0) continue;
+                        uint64_t nid_lo = node->neighbors.entries[ni].node_id_lo;
+                        uint32_t t_lo = (uint32_t)(nid_lo & 0xFFFFFFFFu) ^ (uint32_t)(nid_lo >> 32);
+                        if (t_lo == (uint32_t)ahdr.dst_id || nid_lo == ahdr.dst_id) {
+                            fwd_idx = (int32_t)ni;
+                            break;
+                        }
+                    }
+                    if (fwd_idx < 0) {
+                        for (uint8_t mi = 0; mi < ADAPTX_NODE_MAP_SIZE; mi++) {
+                            const adaptx_node_map_entry_t* me = &node->node_map[mi];
+                            if (!(me->flags & ADAPTX_NODE_MAP_FLAG_VALID)) continue;
+                            uint32_t t_lo = (uint32_t)(me->node_id & 0xFFFFFFFFu) ^ (uint32_t)(me->node_id >> 32);
+                            if (t_lo == (uint32_t)ahdr.dst_id || me->node_id == ahdr.dst_id) {
+                                adaptx_bloom_t vz = {0};
+                                int32_t r = adaptx_find_next_hop(&node->neighbors, node->holo_id,
+                                                                 me->holo_id,
+                                                                 adaptx_ring_position(me->holo_id), vz, 0);
+                                int8_t ci = (r >= 0) ? (int8_t)(r & 0xFF) : -1;
+                                if (ci >= 0 && node->nb_addr_lens[ci] > 0) fwd_idx = (int32_t)ci;
+                                break;
+                            }
+                        }
+                    }
+                    if (fwd_idx >= 0 && len <= ADAPTX_MAX_PACKET) {
+                        uint8_t fbuf[ADAPTX_MAX_PACKET];
+                        memcpy(fbuf, data, len);
+                        fbuf[2] = (uint8_t)(ahdr.ttl - 1);
+                        fbuf[3] = (uint8_t)(ahdr.hop_count + 1);
+                        outbox_push_prio(node, node->nb_addrs[fwd_idx],
+                                         node->nb_addr_lens[fwd_idx], fbuf, len);
+                    }
+                }
             }
             break;
         }
@@ -4396,6 +4460,13 @@ static void pending_tick(adaptx_node_t* node, uint32_t now_ms) {
                             node->pending[i].data_len)) {
                     /* Outbox full - will retry on next tick */
                 }
+            } else if (node->pending[i].dst_addr_len > 0) {
+                /* v10b: fallback to last known next-hop addr (e.g. direct peer / shortcut) */
+                (void)outbox_push(node,
+                                  node->pending[i].dst_addr,
+                                  node->pending[i].dst_addr_len,
+                                  node->pending[i].data,
+                                  node->pending[i].data_len);
             } else {
                 /* No route found - give up earlier */
                 node->pending[i].active = 0;
@@ -4586,4 +4657,8 @@ void adaptx_node_get_security_stats(const adaptx_node_t* node,
     if (out_sybil_drops) *out_sybil_drops = node->sybil_drops;
     if (out_rl_drops) *out_rl_drops = node->rl_drops;
     if (out_shortcut_hits) *out_shortcut_hits = node->shortcuts.total_hits;
+}
+
+uint32_t adaptx_node_get_dedup_drops(const adaptx_node_t* node) {
+    return node ? node->dedup_drops : 0;
 }
