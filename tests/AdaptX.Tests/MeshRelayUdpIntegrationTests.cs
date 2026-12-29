@@ -72,6 +72,7 @@ public sealed class MeshRelayUdpIntegrationTests
         var relay = new AdaptXNode(CreateOptions(0xB201, deviceClass: 4));
         await using var target = new AdaptXNode(CreateOptions(0xC201, deviceClass: 1));
 
+        bool relayStopped = false;
         try
         {
             Assert.True(source.AddSeed(relay.LocalEndpoint!));
@@ -102,6 +103,7 @@ public sealed class MeshRelayUdpIntegrationTests
             // Stop the intermediate UDP node. A successful local enqueue is
             // not proof of delivery; the receiver must remain silent.
             await relay.DisposeAsync();
+            relayStopped = true;
 
             var afterFailure = NewMessageSource();
             target.MessageReceived += message => afterFailure.TrySetResult(message.Payload);
@@ -113,7 +115,7 @@ public sealed class MeshRelayUdpIntegrationTests
         }
         finally
         {
-            await relay.DisposeAsync();
+            if (!relayStopped) await relay.DisposeAsync();
         }
     }
 
