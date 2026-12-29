@@ -48,7 +48,9 @@ jobs:
             "printf 'beacon\\nnode\\n' | dotnet run --project src/AdaptX.Demo/AdaptX.Demo.csproj --configuration Release --no-build" \
             2>&1 | tee adaptx-wan-node.log
           status=${PIPESTATUS[0]}
-          if [ "$status" -ne 124 ] && [ "$status" -ne 130 ] && [ "$status" -ne 0 ]; then
+          # GNU timeout returns 137 when the app ignores SIGINT and the kill-after
+          # deadline expires. The four-minute probe is intentionally time-bounded.
+          if [ "$status" -ne 124 ] && [ "$status" -ne 130 ] && [ "$status" -ne 137 ] && [ "$status" -ne 0 ]; then
             echo "WAN node exited unexpectedly: $status"
             exit "$status"
           fi
