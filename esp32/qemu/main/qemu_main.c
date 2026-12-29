@@ -99,8 +99,86 @@ static bool test_lan_beacon_wire(void) {
     return true;
 }
 
+/* ── ESP32-profile neighbor-table regression tests ───────────────────── */
+
+static bool bloom_equal(adaptx_bloom_t a, adaptx_bloom_t b) {
+#if ADAPTX_BLOOM_BITS == 256
+    return a.w0 == b.w0 && a.w1 == b.w1 && a.w2 == b.w2 && a.w3 == b.w3;
+#else
+    return a.lo == b.lo && a.hi == b.hi;
+#endif
+}
+
+static bool test_esp32_neighbor_churn(void) {
+    /* This firmware is compiled with ADAPTX_PROFILE_ESP32: 12 neighbors,
+       8 control-outbox slots, 128-bit Bloom. */
+    if (ADAPTX_MAX_NEIGHBORS != 12 || ADAPTX_CTRL_OUTBOX_SIZE != 8 ||
+        ADAPTX_BLOOM_BITS != 128) {
+        ESP_LOGE(TAG, "FAIL: wrong ESP32 profile: neighbors=%u ctrl=%u bloom=%u",
+                 (unsigned)ADAPTX_MAX_NEIGHBORS,
+                 (unsigned)ADAPTX_CTRL_OUTBOX_SIZE,
+                 (unsigned)ADAPTX_BLOOM_BITS);
+        return false;
+    }
+
+    adaptx_neighbor_table_t table;
+    adaptx_nb_init(&table, 0);
+    adaptx_holo_t ids[ADAPTX_MAX_NEIGHBORS];
+    for (uint8_t i = 0; i < ADAPTX_MAX_NEIGHBORS; ++i) {
+        ids[i].lo = 0x100000000ULL + (uint64_t)i * 0x10001ULL;
+        ids[i].hi = 0xABCDEF0000000000ULL + i;
+        if (adaptx_nb_add(&table, ids[i], (uint64_t)i + 1, 0, 0, 0, 0, 0) < 0)
+            return false;
+        adaptx_nb_touch(&table, i, 100);
+    }
+    if (adaptx_nb_count(&table) != ADAPTX_MAX_NEIGHBORS) return false;
+
+    /* Remove a middle entry, verify compaction and rebuild Bloom from survivors. */
+    const uint8_t removed_idx = ADAPTX_MAX_NEIGHBORS / 2;
+    adaptx_nb_remove(&table, removed_idx);
+    if (adaptx_nb_count(&table) != ADAPTX_MAX_NEIGHBORS - 1) return false;
+    adaptx_nb_rebuild_bloom(&table);
+    adaptx_bloom_t expected = {0};
+    for (uint8_t i = 0; i < table.count; ++i) {
+        uint8_t original = (i < removed_idx) ? i : (uint8_t)(i + 1);
+        if (table.entries[i].holo_id.lo != ids[original].lo ||
+            table.entries[i].holo_id.hi != ids[original].hi) return false;
+        expected = adaptx_bloom_add(expected, ids[original]);
+    }
+    if (!bloom_equal(table.my_bloom, expected)) return false;
+
+    /* Re-discover the removed peer, then force a full-table eviction. */
+    if (adaptx_nb_add(&table, ids[removed_idx], removed_idx + 1, 0, 0, 0, 0, 0) < 0)
+        return false;
+    adaptx_holo_t newcomer = {
+        .lo = 0xFEDCBA9876543210ULL,
+        .hi = 0x0123456789ABCDEFULL
+    };
+    if (adaptx_nb_add(&table, newcomer, 0xFEED, 0, 0, 0, 0, 0) < 0)
+        return false;
+    if (adaptx_nb_count(&table) != ADAPTX_MAX_NEIGHBORS) return false;
+    adaptx_nb_rebuild_bloom(&table);
+    expected = (adaptx_bloom_t){0};
+    for (uint8_t i = 0; i < table.count; ++i)
+        expected = adaptx_bloom_add(expected, table.entries[i].holo_id);
+    if (!bloom_equal(table.my_bloom, expected)) return false;
+
+    /* All entries were last seen at 100; expire them and require an empty Bloom. */
+    if (adaptx_nb_expire(&table, 200, 50) != ADAPTX_MAX_NEIGHBORS) return false;
+    adaptx_nb_rebuild_bloom(&table);
+    if (adaptx_nb_count(&table) != 0 || !ADAPTX_BLOOM_EMPTY(table.my_bloom))
+        return false;
+
+    ESP_LOGI(TAG, "PASS: ESP32 neighbor churn (middle removal, re-add, full eviction, expiry, Bloom)");
+    return true;
+}
+
 static bool run_core_smoke_test(void) {
     ESP_LOGI(TAG, "BEGIN: in-memory core smoke test (not Beacon networking)");
+    if (!test_esp32_neighbor_churn()) {
+        ESP_LOGE(TAG, "FAIL: ESP32 neighbor churn tests");
+        return false;
+    }
     const uint32_t heap_before = esp_get_free_heap_size();
     adaptx_node_t *a = adaptx_create_parts(0xA001u, 0, ADAPTX_DEV_MCU_STD);
     adaptx_node_t *b = adaptx_create_parts(0xB001u, 0, ADAPTX_DEV_MCU_STD);
@@ -478,10 +556,14 @@ void app_main(void) {
         return;
     }
 
+#if !defined(ADAPTX_QEMU_OFFLINE_ONLY)
     if (!run_real_beacon_https_test()) {
         ESP_LOGE(TAG, "ADAPTX_QEMU_TESTS_FAILED: real HTTPS Beacon");
         return;
     }
+#else
+    ESP_LOGI(TAG, "SKIP: live Beacon test disabled for deterministic offline CI");
+#endif
 
     ESP_LOGI(TAG, "ADAPTX_QEMU_TESTS_PASSED");
 }
