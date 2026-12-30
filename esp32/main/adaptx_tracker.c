@@ -12,10 +12,14 @@
 #include <stdint.h>
 #include <sys/socket.h>
 #include <arpa/inet.h>
+#include <netdb.h>
 
 #include "sdkconfig.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "esp_heap_caps.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "esp_http_client.h"
 #include "esp_crt_bundle.h"
 #include "mbedtls/sha1.h"
@@ -29,9 +33,26 @@
 #define TRACKER_QUERY_MAX         900
 #define TRACKER_MAX_PEERS         16
 #define TRACKER_DEFAULT_INTERVAL  1800
+#define TRACKER_RETRY_INITIAL     5
+#define TRACKER_RETRY_MAX        60
 #define TRACKER_RETRY_INTERVAL    60
+#define TRACKER_PEER_POLL_INTERVAL_MS 60000u
 
 static const char *TAG = "adaptx_tracker";
+
+static void tracker_log_resources(const char *stage)
+{
+    const uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+    UBaseType_t stack_words = uxTaskGetStackHighWaterMark(NULL);
+    ESP_LOGI(TAG,
+             "Resources %s: internal_free=%u internal_min=%u internal_largest=%u stack_hwm=%u words (%u bytes)",
+             stage,
+             (unsigned)heap_caps_get_free_size(caps),
+             (unsigned)heap_caps_get_minimum_free_size(caps),
+             (unsigned)heap_caps_get_largest_free_block(caps),
+             (unsigned)stack_words,
+             (unsigned)(stack_words * sizeof(StackType_t)));
+}
 
 static const uint8_t s_permutations[24][4] = {
     {0,1,2,3}, {0,1,3,2}, {0,2,1,3}, {0,2,3,1}, {0,3,1,2}, {0,3,2,1},
@@ -59,6 +80,29 @@ static bool s_paused;
 static esp_err_t tracker_http_event(esp_http_client_event_t *event)
 {
     tracker_http_response_t *response = (tracker_http_response_t *)event->user_data;
+    switch (event->event_id) {
+    case HTTP_EVENT_ERROR:
+        ESP_LOGW(TAG, "HTTP event: ERROR");
+        break;
+    case HTTP_EVENT_ON_CONNECTED:
+        ESP_LOGI(TAG, "HTTP event: CONNECTED (TCP/TLS established)");
+        break;
+    case HTTP_EVENT_HEADERS_SENT:
+        ESP_LOGI(TAG, "HTTP event: HEADERS_SENT");
+        break;
+    case HTTP_EVENT_ON_HEADER:
+        if (event->header_key && event->header_value)
+            ESP_LOGI(TAG, "HTTP response header: %s: %s", event->header_key, event->header_value);
+        break;
+    case HTTP_EVENT_ON_FINISH:
+        ESP_LOGI(TAG, "HTTP event: FINISH");
+        break;
+    case HTTP_EVENT_DISCONNECTED:
+        ESP_LOGI(TAG, "HTTP event: DISCONNECTED");
+        break;
+    default:
+        break;
+    }
     if (!response || event->event_id != HTTP_EVENT_ON_DATA ||
         !event->data || event->data_len <= 0)
         return ESP_OK;
@@ -213,7 +257,8 @@ static bool is_public_ipv6(const uint8_t *ip)
 }
 
 static int tracker_parse_response(const tracker_http_response_t *response,
-                                  const uint8_t *own_endpoint, uint8_t own_endpoint_len)
+                                  const uint8_t *own_endpoint, uint8_t own_endpoint_len,
+                                  bool collect_peers)
 {
     const uint8_t *data = response->body;
     size_t len = response->length;
@@ -222,6 +267,9 @@ static int tracker_parse_response(const tracker_http_response_t *response,
 
     size_t offset = 1;
     int interval = TRACKER_DEFAULT_INTERVAL;
+    uint16_t peers4 = 0, peers6 = 0;
+    uint16_t queued = 0, queue_full = 0, no_queue = 0;
+    uint16_t invalid_port = 0, non_public = 0, self_peer = 0;
     while (offset < len && data[offset] != 'e') {
         const uint8_t *key;
         size_t key_len;
@@ -241,15 +289,26 @@ static int tracker_parse_response(const tracker_http_response_t *response,
             for (size_t i = 0; i < compact_len; i += stride) {
                 const uint8_t *peer = compact + i;
                 uint16_t port = ((uint16_t)peer[stride - 2] << 8) | peer[stride - 1];
-                if (port == 0 || (ipv6 ? !is_public_ipv6(peer) : !is_public_ipv4(peer)) ||
-                    (own_endpoint_len == stride && memcmp(peer, own_endpoint, stride) == 0))
+                if (ipv6) peers6++; else peers4++;
+                if (port == 0) { invalid_port++; continue; }
+                if (ipv6 ? !is_public_ipv6(peer) : !is_public_ipv4(peer)) {
+                    non_public++;
                     continue;
-                if (s_peer_queue) {
-                    uint8_t item[19] = {0};
-                    item[0] = (uint8_t)stride;
-                    memcpy(item + 1, peer, stride);
-                    (void)xQueueSend(s_peer_queue, item, 0);
                 }
+                if (own_endpoint_len == stride && memcmp(peer, own_endpoint, stride) == 0) {
+                    self_peer++;
+                    continue;
+                }
+                if (!collect_peers) continue;
+                if (!s_peer_queue) { no_queue++; continue; }
+
+                uint8_t item[19] = {0};
+                item[0] = (uint8_t)stride;
+                memcpy(item + 1, peer, stride);
+                if (xQueueSend(s_peer_queue, item, 0) == pdTRUE)
+                    queued++;
+                else
+                    queue_full++;
             }
         } else if (key_len == 8 && memcmp(key, "interval", 8) == 0) {
             if (!benc_read_integer(data, len, &offset, &interval))
@@ -269,12 +328,22 @@ static int tracker_parse_response(const tracker_http_response_t *response,
     }
     if (interval < 60) interval = 60;
     if (interval > 86400) interval = 86400;
+    if (collect_peers) {
+        UBaseType_t waiting = s_peer_queue ? uxQueueMessagesWaiting(s_peer_queue) : 0;
+        UBaseType_t spaces = s_peer_queue ? uxQueueSpacesAvailable(s_peer_queue) : 0;
+        ESP_LOGI(TAG,
+                 "Tracker peers: IPv4=%u IPv6=%u queued=%u queue_full=%u no_queue=%u invalid_port=%u non_public=%u self=%u queue=%u/%u",
+                 (unsigned)peers4, (unsigned)peers6, (unsigned)queued,
+                 (unsigned)queue_full, (unsigned)no_queue,
+                 (unsigned)invalid_port, (unsigned)non_public, (unsigned)self_peer,
+                 (unsigned)waiting, (unsigned)(waiting + spaces));
+    }
     return interval;
 }
 
 static int tracker_announce_one(const uint8_t *endpoint, uint8_t endpoint_len,
                                 const uint8_t info_hash[20],
-                                const uint8_t peer_id[20], bool started)
+                                const uint8_t peer_id[20], const char *event)
 {
     char query[TRACKER_QUERY_MAX] = {0};
     size_t used = 0;
@@ -295,9 +364,9 @@ static int tracker_announce_one(const uint8_t *endpoint, uint8_t endpoint_len,
         !append_text(query, sizeof(query), &used, "downloaded", "0") ||
         !append_text(query, sizeof(query), &used, "left", "1") ||
         !append_text(query, sizeof(query), &used, "compact", "1") ||
-        !append_text(query, sizeof(query), &used, "numwant", "50") ||
+        !append_text(query, sizeof(query), &used, "numwant", "30") ||
         (!ipv6 && !append_text(query, sizeof(query), &used, "ip", ip_text)) ||
-        (started && !append_text(query, sizeof(query), &used, "event", "started"))) {
+        (event && !append_text(query, sizeof(query), &used, "event", event))) {
         ESP_LOGW(TAG, "Tracker query buffer too small");
         return -1;
     }
@@ -307,6 +376,26 @@ static int tracker_announce_one(const uint8_t *endpoint, uint8_t endpoint_len,
                            CONFIG_ADAPTX_TRACKER_URL, query);
     if (url_len <= 0 || (size_t)url_len >= sizeof(url))
         return -1;
+
+    struct addrinfo hints = {0}, *resolved = NULL;
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    int dns_err = getaddrinfo("tracker.aburaya.live", "443", &hints, &resolved);
+    if (dns_err == 0) {
+        for (struct addrinfo *ai = resolved; ai; ai = ai->ai_next) {
+            char address[INET6_ADDRSTRLEN] = {0};
+            const void *src = NULL;
+            if (ai->ai_family == AF_INET)
+                src = &((struct sockaddr_in *)ai->ai_addr)->sin_addr;
+            else if (ai->ai_family == AF_INET6)
+                src = &((struct sockaddr_in6 *)ai->ai_addr)->sin6_addr;
+            if (src && inet_ntop(ai->ai_family, src, address, sizeof(address)))
+                ESP_LOGI(TAG, "Tracker DNS family=%d address=%s", ai->ai_family, address);
+        }
+        freeaddrinfo(resolved);
+    } else {
+        ESP_LOGW(TAG, "Tracker DNS lookup failed: %d", dns_err);
+    }
 
     tracker_http_response_t response = {0};
     esp_http_client_config_t config = {
@@ -323,15 +412,17 @@ static int tracker_announce_one(const uint8_t *endpoint, uint8_t endpoint_len,
     (void)esp_http_client_set_header(client, "User-Agent", "AdaptX/1.0");
     esp_err_t err = esp_http_client_perform(client);
     int status = esp_http_client_get_status_code(client);
+    int socket_errno = esp_http_client_get_errno(client);
     esp_http_client_cleanup(client);
 
     if (err != ESP_OK || status != 200) {
-        ESP_LOGW(TAG, "Tracker HTTP failed: err=%s status=%d",
-                 esp_err_to_name(err), status);
+        ESP_LOGW(TAG, "Tracker HTTP failed: err=%s status=%d socket_errno=%d",
+                 esp_err_to_name(err), status, socket_errno);
         return -1;
     }
 
-    return tracker_parse_response(&response, endpoint, endpoint_len);
+    return tracker_parse_response(&response, endpoint, endpoint_len,
+                                  !event || strcmp(event, "stopped") != 0);
 }
 
 static void tracker_build_identity(uint64_t node_id,
@@ -366,6 +457,34 @@ static void tracker_build_identity(uint64_t node_id,
     }
 }
 
+static uint8_t tracker_announce_endpoint_set(
+    const uint8_t *endpoint, uint8_t endpoint_len,
+    uint8_t info_hashes[TRACKER_SWARM_COUNT][20],
+    const uint8_t peer_id[20], uint8_t permutation_index,
+    const char *event, int *refresh, uint8_t requested_mask)
+{
+    uint8_t succeeded_mask = 0;
+    for (int pos = 0; pos < TRACKER_SWARM_COUNT; pos++) {
+        uint8_t swarm = s_permutations[permutation_index][pos];
+        uint8_t bit = (uint8_t)(1U << swarm);
+        if ((requested_mask & bit) == 0) continue;
+
+        int interval = tracker_announce_one(
+            endpoint, endpoint_len, info_hashes[swarm], peer_id, event);
+        ESP_LOGI(TAG, "announce swarm-%u family=IPv%u event=%s result=%s interval=%d",
+                 (unsigned)swarm, endpoint_len == 18 ? 6U : 4U,
+                 event ? event : "update", interval > 0 ? "ok" : "failed", interval);
+        if (interval > 0) {
+            succeeded_mask |= bit;
+            if (interval > *refresh) *refresh = interval;
+        }
+        vTaskDelay(pdMS_TO_TICKS(250));
+    }
+    return succeeded_mask;
+}
+
+#define TRACKER_ALL_SWARMS_MASK ((uint8_t)((1U << TRACKER_SWARM_COUNT) - 1U))
+
 static void tracker_task(void *arg)
 {
     (void)arg;
@@ -375,8 +494,12 @@ static void tracker_task(void *arg)
     tracker_build_identity(s_node_id, info_hashes, peer_id, &permutation_index);
 
     uint8_t last4[6] = {0}, last6[18] = {0};
-    bool had4 = false, had6 = false, attempted = false;
+    bool had4 = false, had6 = false;
+    /* One bit per info_hash: retain failed registrations/stops for retry. */
+    uint8_t registered4 = 0, registered6 = 0;
     uint64_t next_refresh_ms = 0;
+    uint64_t next_peer_poll_ms = 0;
+    uint32_t retry_delay_s = TRACKER_RETRY_INITIAL;
 
     for (;;) {
         uint8_t endpoint4[6], endpoint6[18];
@@ -386,44 +509,123 @@ static void tracker_task(void *arg)
         memcpy(endpoint4, s_ipv4_endpoint, sizeof(endpoint4));
         memcpy(endpoint6, s_ipv6_endpoint, sizeof(endpoint6));
         portEXIT_CRITICAL(&s_tracker_mux);
+
+        bool changed4 = ready4 && (!had4 || memcmp(endpoint4, last4, 6) != 0);
+        bool changed6 = ready6 && (!had6 || memcmp(endpoint6, last6, 18) != 0);
+        bool removed4 = registered4 != 0 && had4 &&
+                        (!ready4 || memcmp(endpoint4, last4, 6) != 0);
+        bool removed6 = registered6 != 0 && had6 &&
+                        (!ready6 || memcmp(endpoint6, last6, 18) != 0);
+        bool blocked4 = false, blocked6 = false;
+
+        /* Stop old endpoint records before announcing a changed endpoint.
+         * Retry only failed swarm stops; never lose their registration state. */
+        if (removed4) {
+            int ignored_refresh = TRACKER_RETRY_INTERVAL;
+            uint8_t stopped = tracker_announce_endpoint_set(
+                last4, 6, info_hashes, peer_id, permutation_index,
+                "stopped", &ignored_refresh, registered4);
+            registered4 &= (uint8_t)~stopped;
+            blocked4 = registered4 != 0;
+            if (!blocked4) had4 = false;
+            else ESP_LOGW(TAG, "IPv4 old endpoint stop incomplete; retrying remaining swarm mask=0x%02x",
+                          (unsigned)registered4);
+        }
+        if (removed6) {
+            int ignored_refresh = TRACKER_RETRY_INTERVAL;
+            uint8_t stopped = tracker_announce_endpoint_set(
+                last6, 18, info_hashes, peer_id, permutation_index,
+                "stopped", &ignored_refresh, registered6);
+            registered6 &= (uint8_t)~stopped;
+            blocked6 = registered6 != 0;
+            if (!blocked6) had6 = false;
+            else ESP_LOGW(TAG, "IPv6 old endpoint stop incomplete; retrying remaining swarm mask=0x%02x",
+                          (unsigned)registered6);
+        }
+
+        if (!ready4 && registered4 == 0) had4 = false;
+        if (!ready6 && registered6 == 0) had6 = false;
+
+        /* Endpoint removals are lifecycle cleanup and run while discovery is paused. */
         if (paused) { vTaskDelay(pdMS_TO_TICKS(2000)); continue; }
 
         uint64_t now_ms = (uint64_t)(esp_timer_get_time() / 1000);
-        bool changed4 = ready4 && (!attempted || !had4 || memcmp(endpoint4, last4, 6) != 0);
-        bool changed6 = ready6 && (!attempted || !had6 || memcmp(endpoint6, last6, 18) != 0);
-        if ((ready4 || ready6) && (changed4 || changed6 || now_ms >= next_refresh_ms)) {
+        if ((ready4 || ready6) &&
+            (changed4 || changed6 || now_ms >= next_refresh_ms)) {
             int refresh = TRACKER_RETRY_INTERVAL;
-            bool any_success = false;
-            bool started4 = !had4 || changed4;
-            bool started6 = !had6 || changed6;
-            for (int pos = 0; pos < TRACKER_SWARM_COUNT; pos++) {
-                uint8_t swarm = s_permutations[permutation_index][pos];
-                if (ready4) {
-                    int interval = tracker_announce_one(endpoint4, 6, info_hashes[swarm], peer_id, started4);
-                    if (interval > 0) { any_success = true; if (interval > refresh) refresh = interval; }
-                }
-                if (ready6) {
-                    int interval = tracker_announce_one(endpoint6, 18, info_hashes[swarm], peer_id, started6);
-                    if (interval > 0) { any_success = true; if (interval > refresh) refresh = interval; }
-                }
-                vTaskDelay(pdMS_TO_TICKS(250));
+            int64_t announce_started_us = esp_timer_get_time();
+            tracker_log_resources("before announce");
+
+            bool registration_incomplete = blocked4 || blocked6;
+            if (ready4 && !blocked4) {
+                uint8_t request_mask4 = registered4 == TRACKER_ALL_SWARMS_MASK
+                    ? TRACKER_ALL_SWARMS_MASK
+                    : (uint8_t)(TRACKER_ALL_SWARMS_MASK & (uint8_t)~registered4);
+                uint8_t announced = tracker_announce_endpoint_set(
+                    endpoint4, 6, info_hashes, peer_id, permutation_index,
+                    (changed4 || registered4 != TRACKER_ALL_SWARMS_MASK) ? "started" : NULL, &refresh, request_mask4);
+                registered4 |= announced;
+                memcpy(last4, endpoint4, 6);
+                had4 = true;
+                if (registered4 != TRACKER_ALL_SWARMS_MASK)
+                    registration_incomplete = true;
             }
-            if (ready4) { memcpy(last4, endpoint4, 6); had4 = true; }
-            if (ready6) { memcpy(last6, endpoint6, 18); had6 = true; }
-            attempted = true;
-            if (any_success) {
-                ESP_LOGI(TAG, "Tracker announce complete: IPv4=%s IPv6=%s refresh=%ds",
-                         ready4 ? "yes" : "no", ready6 ? "yes" : "no", refresh);
+            if (ready6 && !blocked6) {
+                uint8_t request_mask6 = registered6 == TRACKER_ALL_SWARMS_MASK
+                    ? TRACKER_ALL_SWARMS_MASK
+                    : (uint8_t)(TRACKER_ALL_SWARMS_MASK & (uint8_t)~registered6);
+                uint8_t announced = tracker_announce_endpoint_set(
+                    endpoint6, 18, info_hashes, peer_id, permutation_index,
+                    (changed6 || registered6 != TRACKER_ALL_SWARMS_MASK) ? "started" : NULL, &refresh, request_mask6);
+                registered6 |= announced;
+                memcpy(last6, endpoint6, 18);
+                had6 = true;
+                if (registered6 != TRACKER_ALL_SWARMS_MASK)
+                    registration_incomplete = true;
+            }
+
+            if (registration_incomplete) {
+                refresh = (int)retry_delay_s;
+                if (retry_delay_s < TRACKER_RETRY_MAX) {
+                    retry_delay_s *= 2;
+                    if (retry_delay_s > TRACKER_RETRY_MAX)
+                        retry_delay_s = TRACKER_RETRY_MAX;
+                }
             } else {
-                refresh = TRACKER_RETRY_INTERVAL;
-                ESP_LOGW(TAG, "All tracker announces failed; retry in %ds", refresh);
+                retry_delay_s = TRACKER_RETRY_INITIAL;
             }
-            next_refresh_ms = (uint64_t)(esp_timer_get_time() / 1000) + (uint64_t)refresh * 1000;
+            ESP_LOGI(TAG, "Tracker announce state: IPv4 mask=0x%02x IPv6 mask=0x%02x refresh=%ds elapsed=%lldms",
+                     (unsigned)registered4, (unsigned)registered6, refresh,
+                     (long long)((esp_timer_get_time() - announce_started_us) / 1000));
+            tracker_log_resources("after announce");
+            next_refresh_ms = (uint64_t)(esp_timer_get_time() / 1000) +
+                              (uint64_t)refresh * 1000;
+            /* Initial/endpoint-change announce already collected peers. Poll one
+             * shared swarm sooner than the long registration interval so nodes
+             * learn newly started peers and refreshed NAT-mapped ports promptly. */
+            next_peer_poll_ms = (uint64_t)(esp_timer_get_time() / 1000) +
+                                TRACKER_PEER_POLL_INTERVAL_MS;
+        } else if (!paused && (ready4 || ready6) && now_ms >= next_peer_poll_ms) {
+            int poll4 = -1, poll6 = -1;
+            if (ready4)
+                poll4 = tracker_announce_one(endpoint4, 6, info_hashes[0], peer_id, NULL);
+            if (ready6)
+                poll6 = tracker_announce_one(endpoint6, 18, info_hashes[0], peer_id, NULL);
+            bool poll_ok = (poll4 > 0) || (poll6 > 0);
+            ESP_LOGI(TAG,
+                     "Tracker peer refresh swarm-0: IPv4=%s IPv6=%s next=%us",
+                     poll4 > 0 ? "ok" : (ready4 ? "failed" : "off"),
+                     poll6 > 0 ? "ok" : (ready6 ? "failed" : "off"),
+                     poll_ok ? (unsigned)(TRACKER_PEER_POLL_INTERVAL_MS / 1000u) : 10u);
+            next_peer_poll_ms = now_ms +
+                (poll_ok ? TRACKER_PEER_POLL_INTERVAL_MS : 10000u);
+        } else if (!ready4 && !ready6 && registered4 == 0 && registered6 == 0) {
+            had4 = false;
+            had6 = false;
         }
         vTaskDelay(pdMS_TO_TICKS(1000));
     }
 }
-
 bool adaptx_tracker_start(uint64_t node_id, QueueHandle_t peer_queue,
                           const uint8_t *endpoint4, uint8_t endpoint4_len,
                           const uint8_t *endpoint6, uint8_t endpoint6_len)
@@ -445,7 +647,7 @@ bool adaptx_tracker_start(uint64_t node_id, QueueHandle_t peer_queue,
     if (s_ipv6_ready) memcpy(s_ipv6_endpoint, endpoint6, 18);
     s_task_started = true;
     portEXIT_CRITICAL(&s_tracker_mux);
-    BaseType_t result = xTaskCreate(tracker_task, "adaptx_tracker", 8192, NULL, 3, NULL);
+    BaseType_t result = xTaskCreate(tracker_task, "adaptx_tracker", 16384, NULL, 3, NULL);
     if (result != pdPASS) {
         portENTER_CRITICAL(&s_tracker_mux); s_task_started = false; portEXIT_CRITICAL(&s_tracker_mux);
         ESP_LOGE(TAG, "Failed to create tracker task"); return false;

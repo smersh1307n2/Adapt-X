@@ -42,7 +42,7 @@ public sealed class DemoNode : IAsyncDisposable
 
         _node.SeedDiscovered += ep =>
         {
-            AdaptXLogger.Log(LogCategory.Bootstrap, $"LAN seed discovered: {ep}", _tag);
+            AdaptXLogger.Log(LogCategory.Bootstrap, $"Bootstrap seed discovered: {ep}", _tag);
         };
         _node.SeedJoinSent += ep =>
         {

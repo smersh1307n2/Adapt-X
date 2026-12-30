@@ -15,31 +15,30 @@
  * We add a secondary check on ice.last_keepalive_ms with ADAPTX_KEEPALIVE_INTERVAL_MS.
  */
 int32_t adaptx_ice_keepalive(adaptx_node_t* node, uint32_t now_ms) {
-    if (!node || !node->ice.enabled) return 0;
-    
-    /* Check keepalive timer */
-    uint32_t elapsed = now_ms - node->ice.last_keepalive_ms;
-    if (elapsed < ADAPTX_KEEPALIVE_INTERVAL_MS) return 0;
-    
-    /* Update keepalive timer */
-    node->ice.last_keepalive_ms = now_ms;
-    
-    /* Build minimal STUN Binding Request (20 bytes) */
-    uint8_t stun_req[20];
-    int32_t req_len = adaptx_stun_build_binding_request(stun_req, sizeof(stun_req), 
-                                                         node->ice.stun_txid);
-    if (req_len <= 0) return -1;
-    
-    /* Push to outbox with STUN server address */
-    if (node->ice.stun_len > 0) {
-        if (node->platform.on_stun_tx) {
-            node->platform.on_stun_tx(node->ice.stun_server, node->ice.stun_len,
-                                      stun_req, (uint16_t)req_len, node->platform.ctx);
-            return 1;
-        }
+    if (!node || !node->ice.enabled || node->ice.stun_len == 0) return 0;
+
+    /* Use the same transaction/timer state machine on every platform. In
+     * native mode the HAL sends on the bound UDP socket; in polling/WASM mode
+     * queue the request so the host sends it through that same socket. */
+    uint8_t stun_req[32];
+    int32_t req_len = adaptx_ice_prepare_request(
+        node, now_ms, stun_req, sizeof(stun_req));
+    if (req_len <= 0) return req_len;
+
+    if (node->platform.on_stun_tx) {
+        node->platform.on_stun_tx(node->ice.stun_server, node->ice.stun_len,
+                                  stun_req, (uint16_t)req_len, node->platform.ctx);
+        return 1;
     }
-    
-    return 0;
+
+    if (outbox_push_prio(node, node->ice.stun_server, node->ice.stun_len,
+                         stun_req, (uint16_t)req_len))
+        return 1;
+
+    /* Do not leave a transaction pending if it could not be queued. */
+    node->ice.stun_pending = 0;
+    node->ice.stun_pending_since_ms = 0;
+    return -1;
 }
 
 /* Start UDP hole punch to peer at given srflx address.

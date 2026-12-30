@@ -23,7 +23,7 @@ Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
 // ═══════════════════════════════════════════
 DemoNode? activeNode = null;
 Task? statsTask = null;
-string? beaconUrl = "https://adaptx.bsite.net"; // always register for global visibility
+string? beaconUrl = null; // Tracker-only discovery; HTTPS Beacon is intentionally disabled.
 string? relayUrl = null;
 
 while (!cts.IsCancellationRequested)
@@ -320,9 +320,16 @@ AdaptXLogger.Log(LogCategory.System, "Goodbye.");
 
 static DemoNode CreateInteractiveNode(string[] parts, string? beaconUrl = null, string? relayUrl = null)
 {
-    ulong nodeId = parts.Length > 1 ? Convert.ToUInt64(parts[1], 16)
-                                    : (ulong)Random.Shared.NextInt64();
-    int port = parts.Length > 2 ? int.Parse(parts[2]) : 0;
+    // Keep the default desktop identity stable across restarts so the Tracker
+    // updates one peer record instead of accumulating stale peer_id entries.
+    // Pass an explicit nodeId when running multiple independent nodes as one user.
+    bool hasExplicitNodeId = parts.Length > 1 &&
+        !parts[1].StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
+        !parts[1].StartsWith("https://", StringComparison.OrdinalIgnoreCase);
+    ulong nodeId = hasExplicitNodeId
+        ? Convert.ToUInt64(parts[1], 16)
+        : LoadOrCreateDesktopNodeId();
+    int port = parts.Length > 2 ? int.Parse(parts[2]) : 9000;
 
     byte[] key;
     if (parts.Length > 3)
@@ -336,16 +343,17 @@ static DemoNode CreateInteractiveNode(string[] parts, string? beaconUrl = null, 
     }
 
     // Relay is only enabled when explicitly requested via "relay <url>" command.
-    // Beacon registration happens regardless (for global visibility),
-    // but data transport stays UDP unless relay is explicitly set.
+    // LAN multicast can be disabled for isolated Tracker-only discovery tests.
     bool isHttp = relayUrl != null;
+    bool lanDiscoveryEnabled = !string.Equals(
+        Environment.GetEnvironmentVariable("ADAPTX_LAN_DISCOVERY"), "0", StringComparison.Ordinal);
 
     var opts = new AdaptXNodeOptions
     {
         NodeId              = nodeId,
         BindPort            = port,
         CryptoKey           = key,
-        LanDiscoveryEnabled = true,
+        LanDiscoveryEnabled = lanDiscoveryEnabled,
         StunServerHost      = "141.147.40.125",
         StunServerPort      = 3478,
         Transport           = isHttp ? AdaptXTransport.Http : AdaptXTransport.Udp,
@@ -359,6 +367,40 @@ static DemoNode CreateInteractiveNode(string[] parts, string? beaconUrl = null, 
     };
 
     return new DemoNode(opts, $"NODE-{nodeId & 0xFFFF:X4}");
+}
+
+static ulong LoadOrCreateDesktopNodeId()
+{
+    string directory = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AdaptX");
+    string path = Path.Combine(directory, "node-id.txt");
+
+    try
+    {
+        if (File.Exists(path) &&
+            ulong.TryParse(File.ReadAllText(path).Trim(),
+                System.Globalization.NumberStyles.HexNumber,
+                System.Globalization.CultureInfo.InvariantCulture, out ulong saved) &&
+            saved != 0)
+            return saved;
+
+        byte[] bytes = System.Security.Cryptography.RandomNumberGenerator.GetBytes(8);
+        ulong created = BitConverter.ToUInt64(bytes);
+        if (created == 0) created = 1;
+
+        Directory.CreateDirectory(directory);
+        File.WriteAllText(path, created.ToString("X16",
+            System.Globalization.CultureInfo.InvariantCulture));
+        return created;
+    }
+    catch (Exception ex)
+    {
+        AdaptXLogger.Log(LogCategory.System,
+            $"Could not persist desktop NodeId ({ex.Message}); using a temporary identity.");
+        byte[] bytes = System.Security.Cryptography.RandomNumberGenerator.GetBytes(8);
+        ulong temporary = BitConverter.ToUInt64(bytes);
+        return temporary == 0 ? 1UL : temporary;
+    }
 }
 
 static async Task RunStatsLoop(DemoNode node, CancellationToken ct)

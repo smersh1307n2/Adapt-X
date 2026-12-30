@@ -13,13 +13,15 @@ namespace AdaptX.Tests;
 public sealed class UdpBootstrapIntegrationTests
 {
     [Fact]
-    public async Task TrackerPool_StoresThirtyCandidates_ButContactsOnlyOneEntryPoint()
+    public async Task TrackerPool_IsBoundedToThirty_AndDoesNotJoinUnverifiedPeers()
     {
         await using var node = new AdaptXNode(CreateOptions(0x1111222233334444));
         int joinCount = 0;
+        int discoveredCount = 0;
         node.SeedJoinSent += _ => Interlocked.Increment(ref joinCount);
+        node.SeedDiscovered += _ => Interlocked.Increment(ref discoveredCount);
 
-        var peers = Enumerable.Range(1, 30)
+        var peers = Enumerable.Range(1, 35)
             .Select(i => new IPEndPoint(IPAddress.Parse($"192.0.2.{i}"), 40000 + i))
             .ToArray();
 
@@ -28,9 +30,75 @@ public sealed class UdpBootstrapIntegrationTests
         int added = (int)method.Invoke(node, [peers])!;
 
         Assert.Equal(30, added);
-        Assert.Equal(1, joinCount);
+        Assert.Equal(30, discoveredCount);
+        Assert.Equal(0, joinCount);
     }
 
+    [Fact]
+    public async Task TrackerCandidate_ConfirmsPongFromIpv4MappedIpv6Endpoint()
+    {
+        await using var node = new AdaptXNode(CreateOptions(0x1111222233334444));
+        var peer = new IPEndPoint(IPAddress.Parse("192.0.2.77"), 45678);
+        MethodInfo add = typeof(AdaptXNode).GetMethod(
+            "AddTrackerSeeds", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        Assert.Equal(1, (int)add.Invoke(node, [new[] { peer }])!);
+
+        FieldInfo field = typeof(AdaptXNode).GetField(
+            "_trackerCandidates", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var candidates = (System.Collections.IDictionary)field.GetValue(node)!;
+        object candidate = candidates.Values.Cast<object>().Single();
+        var pending = (HashSet<uint>)candidate.GetType()
+            .GetProperty("PendingProbeTimestamps")!.GetValue(candidate)!;
+        uint timestamp = Assert.Single(pending);
+
+        byte[] pong = new byte[49];
+        pong[0] = 0x02;
+        pong[20] = (byte)(timestamp >> 24);
+        pong[21] = (byte)(timestamp >> 16);
+        pong[22] = (byte)(timestamp >> 8);
+        pong[23] = (byte)timestamp;
+
+        MethodInfo confirm = typeof(AdaptXNode).GetMethod(
+            "TryConfirmTrackerCandidate", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        bool verified = (bool)confirm.Invoke(node, [pong,
+            new IPEndPoint(IPAddress.Parse("::ffff:192.0.2.77"), 45678)])!;
+
+        Assert.True(verified);
+        Assert.Empty(candidates);
+
+        // A verified Tracker candidate must be promoted to the real core seed
+        // table so JOIN/NEIGHBORS can establish the overlay connection.
+        FieldInfo knownSeedsField = typeof(AdaptXNode).GetField(
+            "_knownSeeds", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var knownSeeds = (HashSet<string>)knownSeedsField.GetValue(node)!;
+        Assert.Contains("192.0.2.77:45678", knownSeeds);
+    }
+    [Fact]
+    public async Task TrackerPool_DoesNotReAddEndpointDuringFailureCooldown()
+    {
+        await using var node = new AdaptXNode(CreateOptions(0x1111222233334444));
+        var peer = new IPEndPoint(IPAddress.Parse("192.0.2.78"), 45679);
+        MethodInfo add = typeof(AdaptXNode).GetMethod(
+            "AddTrackerSeeds", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        Assert.Equal(1, (int)add.Invoke(node, [new[] { peer }])!);
+
+        FieldInfo field = typeof(AdaptXNode).GetField(
+            "_trackerCandidates", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var candidates = (System.Collections.IDictionary)field.GetValue(node)!;
+        object candidate = candidates.Values.Cast<object>().Single();
+        candidate.GetType().GetProperty("Attempts")!.SetValue(candidate, 3);
+        candidate.GetType().GetProperty("LastProbeUtc")!
+            .SetValue(candidate, DateTime.UtcNow.AddSeconds(-11));
+
+        MethodInfo prune = typeof(AdaptXNode).GetMethod(
+            "PruneTrackerCandidates", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        prune.Invoke(node, null);
+        Assert.Empty(candidates);
+
+        int reAdded = (int)add.Invoke(node, [new[] { peer }])!;
+        Assert.Equal(0, reAdded);
+        Assert.Empty(candidates);
+    }
     [Fact]
     public async Task BootstrapNode_RefersItsNeighbor_AndNewcomerRoutesThroughIt()
     {

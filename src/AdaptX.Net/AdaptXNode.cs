@@ -77,6 +77,7 @@ public sealed class AdaptXNode : IAsyncDisposable
     private readonly Task? _beaconHeartbeatLoop;
     private readonly int _nodePtr;
     private readonly int _wireBuf;
+    private readonly int _wireBufSize;
 
     // Profile-dependent buffer layout (read from WASM at startup).
     // Desktop: MAX_PACKET=512, MISC_OFFSET=1800
@@ -112,6 +113,28 @@ public sealed class AdaptXNode : IAsyncDisposable
     private readonly bool _cryptoEnabled;
     // Thread-safe seed deduplication (HashSet for O(1) lookup vs List.Any O(n))
     private readonly HashSet<string> _knownSeeds = new();
+    // Tracker peers are staged and probed before the core sees them as neighbors.
+    // The core itself expires unresponsive neighbors; this bounded table expires
+    // unresponsive Tracker candidates without consuming the permanent seed slots.
+    private readonly object _trackerCandidateLock = new();
+    private readonly Dictionary<string, TrackerCandidate> _trackerCandidates = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, DateTime> _trackerCandidateCooldowns = new(StringComparer.Ordinal);
+    private const int MaxTrackerCandidates = 30;
+    private const int MaxTrackerProbeAttempts = 3;
+    private const int MaxTrackerCandidateCooldowns = 60;
+    private static readonly TimeSpan TrackerCandidateFailureCooldown = TimeSpan.FromMinutes(2);
+    private static readonly TimeSpan TrackerCandidateTtl = TimeSpan.FromSeconds(90);
+    private sealed class TrackerCandidate(IPEndPoint endpoint, DateTime seenUtc)
+    {
+        public IPEndPoint Endpoint { get; } = endpoint;
+        public DateTime LastSeenUtc { get; set; } = seenUtc;
+        public DateTime LastProbeUtc { get; set; } = DateTime.MinValue;
+        public int Attempts { get; set; }
+        public HashSet<uint> PendingProbeTimestamps { get; } = new();
+    }
+    private int _udpRxDiagnosticCount;
+    private int _udpJoinTxDiagnosticCount;
+    private int _stunKeepaliveLogCount;
     // Lock-free RX queue: RX loop enqueues raw packets, RunAsync processes them under _coreLock
     /// <summary>
     /// Симулированная задержка входящих пакетов (мс). Используется для тестирования
@@ -189,6 +212,9 @@ public sealed class AdaptXNode : IAsyncDisposable
         _nodeId = nodeId;
         _nodePtr = _core.NodeCreate(nodeId, options.DeviceClass);
         _wireBuf = _core.WireGetBuf();
+        _wireBufSize = _core.WireGetBufSize();
+        if (_wireBufSize < 80)
+            throw new InvalidOperationException("WASM wire buffer is too small for Tracker probes");
 
         // Read profile-dependent layout from WASM (Desktop vs ESP32 vs ESP32_SIM)
         _maxPacket      = _core.GetMaxPacket();
@@ -385,29 +411,172 @@ public sealed class AdaptXNode : IAsyncDisposable
 
     private int AddTrackerSeeds(IEnumerable<IPEndPoint> peers)
     {
-        // All platform profiles retain up to 30 unique bootstrap candidates.
-        // This candidate list is separate from the active neighbor table.
-        // Contact one randomized entry point; keep the rest for sequential failover.
-        var candidates = peers.ToList();
-        for (int i = candidates.Count - 1; i > 0; i--)
+        DateTime now = DateTime.UtcNow;
+        var discovered = new List<IPEndPoint>();
+        lock (_trackerCandidateLock)
         {
-            int j = System.Security.Cryptography.RandomNumberGenerator.GetInt32(i + 1);
-            (candidates[i], candidates[j]) = (candidates[j], candidates[i]);
-        }
+            foreach (string expired in _trackerCandidates
+                .Where(pair => now - pair.Value.LastSeenUtc > TrackerCandidateTtl)
+                .Select(pair => pair.Key).ToArray())
+                _trackerCandidates.Remove(expired);
 
-        int added = 0;
-        bool connectFirstCandidate = true;
-        foreach (IPEndPoint peer in candidates)
-        {
-            if (AddSeedInternal(peer, 0, connectFirstCandidate))
+            foreach (string expired in _trackerCandidateCooldowns.Where(pair => pair.Value <= now).Select(pair => pair.Key).ToArray())
+                _trackerCandidateCooldowns.Remove(expired);
+            foreach (IPEndPoint peer in peers)
             {
-                added++;
-                connectFirstCandidate = false;
-                SeedDiscovered?.Invoke(peer);
+                if (peer.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork ||
+                    peer.Port is < 1 or > 65535 ||
+                    (_publicEndpoint != null && _publicEndpoint.Equals(peer)))
+                    continue;
+
+                string key = $"{peer.Address}:{peer.Port}";
+                if (_trackerCandidateCooldowns.TryGetValue(key, out DateTime retryAfter) && now < retryAfter)
+                    continue;
+                if (_trackerCandidates.TryGetValue(key, out TrackerCandidate? existing))
+                {
+                    existing.LastSeenUtc = now;
+                    // A fresh Tracker snapshot permits a bounded retry of a peer
+                    // that failed the previous probe window.
+                    if (existing.Attempts >= MaxTrackerProbeAttempts &&
+                        now - existing.LastProbeUtc >= TimeSpan.FromSeconds(30))
+                    {
+                        existing.Attempts = 0;
+                        existing.PendingProbeTimestamps.Clear();
+                    }
+                    continue;
+                }
+
+                if (_trackerCandidates.Count >= MaxTrackerCandidates)
+                    continue;
+
+                _trackerCandidates.Add(key, new TrackerCandidate(peer, now));
+                discovered.Add(peer);
             }
         }
-        return added;
+
+        foreach (IPEndPoint peer in discovered)
+            SeedDiscovered?.Invoke(peer);
+
+        ProbeTrackerCandidates();
+        return discovered.Count;
     }
+
+    private void ProbeTrackerCandidates()
+    {
+        if (_udp == null || _cts.IsCancellationRequested)
+            return;
+
+        DateTime now = DateTime.UtcNow;
+        var due = new List<(TrackerCandidate Candidate, uint Timestamp)>();
+        lock (_trackerCandidateLock)
+        {
+            foreach (TrackerCandidate candidate in _trackerCandidates.Values
+                .OrderBy(c => c.LastProbeUtc).ThenBy(c => c.LastSeenUtc))
+            {
+                if (due.Count >= 3)
+                    break;
+                if (candidate.Attempts >= MaxTrackerProbeAttempts ||
+                    now - candidate.LastProbeUtc < TimeSpan.FromSeconds(2))
+                    continue;
+
+                uint timestamp = NowMs();
+                candidate.LastProbeUtc = now;
+                candidate.Attempts++;
+                candidate.PendingProbeTimestamps.Add(timestamp);
+                due.Add((candidate, timestamp));
+            }
+        }
+
+        foreach (var item in due)
+        {
+            try
+            {
+                byte[] ping;
+                int pingLen;
+                lock (_coreLock)
+                {
+                    // Use the reserved tail after node-map/resolve scratch; MISC+700 overlaps Node Map.
+                    int pingPtr = _wireBuf + _wireBufSize - 80;
+                    pingLen = _core.WireWritePing(
+                        pingPtr, 80, (uint)(_nodeId & 0xFFFFFFFF), item.Timestamp, _nodeId);
+                    if (pingLen <= 0)
+                        continue;
+                    ping = _core.ReadBytes(pingPtr, pingLen);
+                }
+
+                _udp.Send(ping, pingLen, item.Candidate.Endpoint);
+                Console.WriteLine(
+                    $"[Tracker] Probe {item.Candidate.Endpoint} attempt={item.Candidate.Attempts}/{MaxTrackerProbeAttempts}");
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[Tracker] Probe send failed to {item.Candidate.Endpoint}: {ex.Message}");
+            }
+        }
+    }
+
+    private bool TryConfirmTrackerCandidate(byte[] packet, IPEndPoint endpoint)
+    {
+        // PONG = 20-byte header + 29-byte payload. Timestamp is echoed in
+        // network byte order and must match one of our outstanding probes.
+        if (packet.Length < 49 || packet[0] != 0x02)
+            return false;
+
+        uint timestamp = System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(
+            packet.AsSpan(20, 4));
+        // Dual-mode UdpClient reports IPv4 senders as IPv4-mapped IPv6.
+        // Tracker candidates are IPv4, so normalize before dictionary lookup.
+        IPAddress address = endpoint.Address.IsIPv4MappedToIPv6
+            ? endpoint.Address.MapToIPv4()
+            : endpoint.Address;
+        string key = $"{address}:{endpoint.Port}";
+        lock (_trackerCandidateLock)
+        {
+            if (!_trackerCandidates.TryGetValue(key, out TrackerCandidate? candidate) ||
+                !candidate.PendingProbeTimestamps.Remove(timestamp))
+                return false;
+
+            _trackerCandidates.Remove(key);
+            _trackerCandidateCooldowns.Remove(key);
+        }
+
+        Console.WriteLine($"[Tracker] Peer verified by matching PONG: {endpoint}");
+        // PONG proves the advertised UDP endpoint is live. Promote it into
+        // the core seed table so the normal JOIN/NEIGHBORS handshake starts.
+        if (!AddSeed(new IPEndPoint(address, endpoint.Port)))
+            Console.WriteLine($"[Tracker] Verified peer could not be queued for JOIN: {endpoint}");
+        return true;
+    }
+
+    private void PruneTrackerCandidates()
+    {
+        DateTime now = DateTime.UtcNow;
+        lock (_trackerCandidateLock)
+        {
+            foreach (string expired in _trackerCandidates
+                .Where(pair => now - pair.Value.LastSeenUtc > TrackerCandidateTtl ||
+                    (pair.Value.Attempts >= MaxTrackerProbeAttempts &&
+                     now - pair.Value.LastProbeUtc > TimeSpan.FromSeconds(10)))
+                .Select(pair => pair.Key).ToArray())
+            {
+                if (_trackerCandidates.TryGetValue(expired, out TrackerCandidate? candidate) &&
+                    candidate.Attempts >= MaxTrackerProbeAttempts)
+                    _trackerCandidateCooldowns[expired] = now + TrackerCandidateFailureCooldown;
+                _trackerCandidates.Remove(expired);
+            }
+
+            foreach (string expired in _trackerCandidateCooldowns
+                .Where(pair => pair.Value <= now).Select(pair => pair.Key).ToArray())
+                _trackerCandidateCooldowns.Remove(expired);
+
+            while (_trackerCandidateCooldowns.Count > MaxTrackerCandidateCooldowns)
+            {
+                string oldest = _trackerCandidateCooldowns.OrderBy(pair => pair.Value).First().Key;
+                _trackerCandidateCooldowns.Remove(oldest);
+            }
+        }
+    }
+
     private async Task TrackerWaitLoopAsync(CancellationToken ct)
     {
         while (!ct.IsCancellationRequested)
@@ -452,31 +621,49 @@ public sealed class AdaptXNode : IAsyncDisposable
     private int ResolveTrackerRefreshSeconds(int trackerSeconds)
     {
         int requested = _options.TrackerRefreshIntervalOverrideSeconds;
+        // Tracker's registration interval can be ~30 minutes. Peer discovery
+        // must refresh sooner because another node may start or its NAT port may
+        // change while this node is already running.
         return requested >= 60
             ? Math.Clamp(requested, 60, 86400)
-            : Math.Clamp(trackerSeconds, 60, 86400);
+            : 60;
     }
 
     private async Task TrackerRefreshLoopAsync(int refreshSeconds, CancellationToken ct)
     {
-        refreshSeconds = ResolveTrackerRefreshSeconds(refreshSeconds);
-        DateTime nextRefresh = DateTime.UtcNow.AddSeconds(refreshSeconds);
+        // Tracker is a rendezvous/bootstrap point, not a live-node registry.
+        // Keep local candidate probes running, but return to Tracker only when
+        // the node has no established neighbors.
+        DateTime nextBootstrap = DateTime.UtcNow.AddSeconds(
+            Math.Clamp(ResolveTrackerRefreshSeconds(refreshSeconds), 30, 300));
 
         while (!ct.IsCancellationRequested)
         {
             try
             {
                 await Task.Delay(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
+                PruneTrackerCandidates();
+                ProbeTrackerCandidates();
 
                 IPEndPoint? current = _publicEndpoint;
                 if (current == null)
                     continue;
 
+                AdaptX.Core.AdaptXStats stats = GetStats();
+                if (stats.NeighborCount > 0)
+                {
+                    // Existing peers exchange referrals and maintain the overlay.
+                    // Do not keep re-registering a healthy node in the Tracker.
+                    nextBootstrap = DateTime.UtcNow.AddSeconds(
+                        Math.Clamp(ResolveTrackerRefreshSeconds(refreshSeconds), 30, 300));
+                    continue;
+                }
+
                 bool endpointChanged = _lastTrackerEndpoint == null ||
                                        !_lastTrackerEndpoint.Equals(current);
                 bool endpointNeedsAttempt = _lastTrackerAttemptEndpoint == null ||
                                             !_lastTrackerAttemptEndpoint.Equals(current);
-                if (!endpointNeedsAttempt && DateTime.UtcNow < nextRefresh)
+                if (!endpointNeedsAttempt && DateTime.UtcNow < nextBootstrap)
                     continue;
 
                 var result = await BitTorrentTrackerBootstrap.AnnounceAsync(
@@ -487,12 +674,14 @@ public sealed class AdaptXNode : IAsyncDisposable
                 _lastTrackerAttemptEndpoint = current;
                 if (result.Succeeded)
                     _lastTrackerEndpoint = current;
-                refreshSeconds = ResolveTrackerRefreshSeconds(result.Succeeded ? result.RefreshIntervalSeconds : 60);
-                nextRefresh = DateTime.UtcNow.AddSeconds(refreshSeconds);
+                refreshSeconds = ResolveTrackerRefreshSeconds(
+                    result.Succeeded ? result.RefreshIntervalSeconds : 60);
+                nextBootstrap = DateTime.UtcNow.AddSeconds(
+                    result.Succeeded ? Math.Clamp(refreshSeconds, 30, 300) : 30);
 
                 Console.WriteLine(
-                    $"[Tracker] Refresh endpoint={current}, peers={result.Peers.Count}, " +
-                    $"newCandidates={added}, next={refreshSeconds}s, trackerOk={result.Succeeded}");
+                    $"[Tracker] Bootstrap retry endpoint={current}, candidates={result.Peers.Count}, " +
+                    $"newCandidates={added}, trackerOk={result.Succeeded}");
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -500,8 +689,8 @@ public sealed class AdaptXNode : IAsyncDisposable
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"[Tracker] Refresh failed: {ex.Message}");
-                nextRefresh = DateTime.UtcNow.AddSeconds(60);
+                Console.WriteLine($"[Tracker] Bootstrap retry failed: {ex.Message}");
+                nextBootstrap = DateTime.UtcNow.AddSeconds(30);
             }
         }
     }
@@ -696,6 +885,43 @@ public sealed class AdaptXNode : IAsyncDisposable
         return true;
     }
 
+    private async Task<bool> StopTrackerEndpointAsync(IPEndPoint endpoint)
+    {
+        for (int attempt = 1; attempt <= 3; attempt++)
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(40));
+            try
+            {
+                var result = await BitTorrentTrackerBootstrap.StopAsync(
+                    _options.TrackerAnnounceUrl,
+                    _options.TrackerSwarmId,
+                    endpoint,
+                    _nodeId,
+                    timeout.Token).ConfigureAwait(false);
+
+                if (result.Succeeded)
+                {
+                    Console.WriteLine($"[Tracker] stopped endpoint={endpoint}, successfulSwarms={result.SuccessfulSwarmCount}/4");
+                    return true;
+                }
+
+                Console.WriteLine(
+                    $"[Tracker] stop incomplete endpoint={endpoint}, successfulSwarms={result.SuccessfulSwarmCount}/4 " +
+                    $"(attempt {attempt}/3)");
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine(
+                    $"[Tracker] stop failed endpoint={endpoint}, attempt {attempt}/3: {ex.Message}");
+            }
+
+            if (attempt < 3)
+                await Task.Delay(TimeSpan.FromSeconds(2 << (attempt - 1))).ConfigureAwait(false);
+        }
+
+        return false;
+    }
+
     public async ValueTask DisposeAsync()
     {
         _cts.Cancel();
@@ -709,6 +935,27 @@ public sealed class AdaptXNode : IAsyncDisposable
         {
             try { await _trackerRefreshTask.ConfigureAwait(false); } catch { /* ignore */ }
         }
+
+        if (_options.TrackerBootstrapEnabled && !_isHttpTransport)
+        {
+            var endpointsToStop = new List<IPEndPoint>(2);
+            if (_lastTrackerEndpoint != null)
+                endpointsToStop.Add(_lastTrackerEndpoint);
+            if (_lastTrackerAttemptEndpoint != null &&
+                !endpointsToStop.Contains(_lastTrackerAttemptEndpoint))
+                endpointsToStop.Add(_lastTrackerAttemptEndpoint);
+
+            foreach (IPEndPoint endpoint in endpointsToStop)
+            {
+                if (!await StopTrackerEndpointAsync(endpoint).ConfigureAwait(false))
+                {
+                    Console.WriteLine(
+                        $"[Tracker] WARNING: could not confirm stopped announce for {endpoint}; " +
+                        "the peer record may remain until tracker expiry.");
+                }
+            }
+        }
+
         _udp?.Dispose();
         _lanUdp?.Dispose();
         _core.NodeDestroy(_nodePtr);
@@ -1309,19 +1556,17 @@ public sealed class AdaptXNode : IAsyncDisposable
 
                 // Sync WASM node_map → C# _holoCache (passively filled by JOIN packets)
                 SyncNodeMapFromWasm();
-                _core.IceKeepalive(_nodePtr, NowMs());
+                int stunKeepaliveQueued = _core.IceKeepalive(_nodePtr, NowMs());
+                if (stunKeepaliveQueued > 0 &&
+                    System.Threading.Interlocked.Increment(ref _stunKeepaliveLogCount) <= 32)
+                    Console.WriteLine("[STUN] Binding Request queued through the bound AdaptX UDP socket.");
                 _core.PunchStep(_nodePtr, NowMs());
                 UpdatePunchStates();
                 _core.BootstrapStep(_nodePtr, NowMs());
                 _core.BootstrapSeedKeepalive(_nodePtr, NowMs());
 
-                if (_stunEndpoint != null)
-                {
-                    int reqPtr = _wireBuf + _stunReqOffset;
-                    int reqLen = _core.IcePrepareRequest(_nodePtr, NowMs(), reqPtr, 80);
-                    if (reqLen > 0)
-                        outgoing.Add((_core.ReadBytes(reqPtr, reqLen), reqLen, _stunEndpoint));
-                }
+                // IceKeepalive above queues STUN through the common ICE state machine.
+                // CollectOutgoingCore sends it via the already-bound UDP socket.
 
                 // 3. Drain inbox + collect outgoing
                 var (msgs, pub) = DrainDeliveredCore();
@@ -1353,6 +1598,13 @@ public sealed class AdaptXNode : IAsyncDisposable
                 // Consume private hairpin-probe replies here; never pass them into the AdaptX wire core.
                 if (TryCompleteHairpinProbe(result.Buffer))
                     continue;
+                TryConfirmTrackerCandidate(result.Buffer, result.RemoteEndPoint);
+                if (!IsStunPacket(result.Buffer) &&
+                    System.Threading.Interlocked.Increment(ref _udpRxDiagnosticCount) <= 64)
+                {
+                    byte type = result.Buffer.Length > 0 ? result.Buffer[0] : (byte)0;
+                    Console.WriteLine($"[UDP RX] from={result.RemoteEndPoint} bytes={result.Buffer.Length} type=0x{type:X2}");
+                }
                 // Lock-free enqueue — RX loop never holds _coreLock, so Broadcast/Tick never starve
                 long deliverAt = Environment.TickCount64 + SimulatedLatencyMs;
                 _rxQueue.Enqueue((result.Buffer, EndPointToAddr(result.RemoteEndPoint), deliverAt));
@@ -1571,6 +1823,9 @@ public sealed class AdaptXNode : IAsyncDisposable
     {
         foreach (var (data, dataLen, ep) in packets)
         {
+            bool isJoin = dataLen > 0 && data[0] == 0x10;
+            bool logJoin = isJoin &&
+                System.Threading.Interlocked.Increment(ref _udpJoinTxDiagnosticCount) <= 64;
             try
             {
                 if (OnSendPacket?.Invoke(data, dataLen, ep) == true) continue;
@@ -1584,6 +1839,12 @@ public sealed class AdaptXNode : IAsyncDisposable
                 if (_udp != null)
                 {
                     _udp.Send(data, dataLen, ep);
+                    if (logJoin)
+                        Console.WriteLine($"[UDP TX] JOIN to={ep} bytes={dataLen} punchOpen={punchOpen}");
+                }
+                else if (logJoin)
+                {
+                    Console.WriteLine($"[UDP TX] JOIN dropped (UDP socket unavailable) to={ep}");
                 }
 
                 // Send via HTTP relay: when explicitly in HTTP mode, or auto-fallback after punch failure
@@ -1602,7 +1863,12 @@ public sealed class AdaptXNode : IAsyncDisposable
                     resp.EnsureSuccessStatusCode();
                 }
             }
-            catch { /* ignore transient send errors */ }
+            catch (Exception ex)
+            {
+                if (logJoin)
+                    Console.WriteLine($"[UDP TX] JOIN failed to={ep}: {ex.Message}");
+                // Ignore transient send errors after logging the first bounded JOIN diagnostics.
+            }
         }
     }
 

@@ -53,7 +53,7 @@
   #define ADAPTX_MAX_TTL                 64
   #define ADAPTX_BLOOM_BITS              128
   #define ADAPTX_HOLOID_JITTER_MS        200
-  #define ADAPTX_KEEPALIVE_INTERVAL_MS   30000
+  #define ADAPTX_KEEPALIVE_INTERVAL_MS   15000
 
 #elif defined(ADAPTX_PROFILE_MCU_STD)
 
@@ -103,7 +103,7 @@
   #define ADAPTX_MAX_TTL                 128
   #define ADAPTX_BLOOM_BITS              256
   #define ADAPTX_HOLOID_JITTER_MS        100
-  #define ADAPTX_KEEPALIVE_INTERVAL_MS   25000
+  #define ADAPTX_KEEPALIVE_INTERVAL_MS   15000
 
 #endif
 

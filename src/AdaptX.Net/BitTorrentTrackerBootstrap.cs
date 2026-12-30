@@ -15,7 +15,10 @@ namespace AdaptX.Net;
 internal sealed record TrackerBootstrapResult(
     IReadOnlyList<IPEndPoint> Peers,
     int RefreshIntervalSeconds,
-    bool Succeeded);
+    int SuccessfulSwarmCount)
+{
+    public bool Succeeded => SuccessfulSwarmCount == 4;
+}
 
 /// <summary>
 /// BitTorrent HTTP(S) tracker used only as an endpoint rendezvous.
@@ -43,18 +46,36 @@ internal static class BitTorrentTrackerBootstrap
         Timeout = TimeSpan.FromSeconds(8)
     };
 
-    public static async Task<TrackerBootstrapResult> AnnounceAsync(
+    public static Task<TrackerBootstrapResult> AnnounceAsync(
         string trackerUrl,
         string swarmId,
         IPEndPoint stunEndpoint,
         ulong nodeId,
         bool started,
+        CancellationToken ct) =>
+        AnnounceCoreAsync(trackerUrl, swarmId, stunEndpoint, nodeId,
+            started ? "started" : null, ct);
+
+    public static Task<TrackerBootstrapResult> StopAsync(
+        string trackerUrl,
+        string swarmId,
+        IPEndPoint stunEndpoint,
+        ulong nodeId,
+        CancellationToken ct) =>
+        AnnounceCoreAsync(trackerUrl, swarmId, stunEndpoint, nodeId, "stopped", ct);
+
+    private static async Task<TrackerBootstrapResult> AnnounceCoreAsync(
+        string trackerUrl,
+        string swarmId,
+        IPEndPoint stunEndpoint,
+        ulong nodeId,
+        string? trackerEvent,
         CancellationToken ct)
     {
         if (stunEndpoint.AddressFamily != AddressFamily.InterNetwork ||
             stunEndpoint.Port is < 1 or > 65535)
         {
-            return new TrackerBootstrapResult([], DefaultRefreshSeconds, false);
+            return new TrackerBootstrapResult([], DefaultRefreshSeconds, 0);
         }
 
         byte[][] infoHashes = BuildInfoHashes(swarmId);
@@ -65,7 +86,7 @@ internal static class BitTorrentTrackerBootstrap
         var peers = new List<IPEndPoint>(MaxPeers);
         var seen = new HashSet<string>(StringComparer.Ordinal);
         int refreshSeconds = 60;
-        bool succeeded = false;
+        int successfulSwarms = 0;
 
         foreach (int swarmIndex in order)
         {
@@ -74,10 +95,13 @@ internal static class BitTorrentTrackerBootstrap
             {
                 var response = await AnnounceOneAsync(
                     trackerUrl, infoHashes[swarmIndex], peerId,
-                    stunEndpoint, started, ct).ConfigureAwait(false);
+                    stunEndpoint, trackerEvent, ct).ConfigureAwait(false);
 
-                succeeded = true;
+                successfulSwarms++;
                 refreshSeconds = Math.Max(refreshSeconds, response.IntervalSeconds);
+
+                if (trackerEvent == "stopped")
+                    continue;
 
                 foreach (IPEndPoint peer in response.Peers)
                 {
@@ -105,8 +129,10 @@ internal static class BitTorrentTrackerBootstrap
 
         return new TrackerBootstrapResult(
             peers,
-            succeeded ? Math.Clamp(refreshSeconds, 60, 86400) : DefaultRefreshSeconds,
-            succeeded);
+            successfulSwarms == SwarmCount
+                ? Math.Clamp(refreshSeconds, 60, 86400)
+                : DefaultRefreshSeconds,
+            successfulSwarms);
     }
 
     private static async Task<(List<IPEndPoint> Peers, int IntervalSeconds)> AnnounceOneAsync(
@@ -114,7 +140,7 @@ internal static class BitTorrentTrackerBootstrap
         byte[] infoHash,
         byte[] peerId,
         IPEndPoint endpoint,
-        bool started,
+        string? trackerEvent,
         CancellationToken ct)
     {
         var query = new StringBuilder(512);
@@ -127,8 +153,8 @@ internal static class BitTorrentTrackerBootstrap
         AppendText(query, "compact", "1");
         AppendText(query, "numwant", "30");
         AppendText(query, "ip", endpoint.Address.ToString());
-        if (started)
-            AppendText(query, "event", "started");
+        if (trackerEvent != null)
+            AppendText(query, "event", trackerEvent);
 
         var baseUri = new Uri(trackerUrl, UriKind.Absolute);
         string separator = string.IsNullOrEmpty(baseUri.Query) ? "?" : "&";

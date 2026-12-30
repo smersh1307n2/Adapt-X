@@ -391,18 +391,30 @@ static bool is_stun_packet(const uint8_t* data, int len) {
 }
 
 /* Deduplicate multicast/seed entries across IPv4 (6B) and IPv6 (18B). */
-static void add_seed_once(adaptx_node_t* node, const uint8_t* packed, uint8_t packed_len,
-                          uint8_t known[ADAPTX_MAX_SEEDS][ADAPTX_ADDR_SIZE],
-                          uint8_t known_lens[ADAPTX_MAX_SEEDS], uint8_t* known_count) {
+/* Returns 1 when added, 0 for duplicate, -1 when rejected/full. */
+static int add_seed_once(adaptx_node_t* node, const uint8_t* packed, uint8_t packed_len,
+                         uint8_t known[ADAPTX_MAX_SEEDS][ADAPTX_ADDR_SIZE],
+                         uint8_t known_lens[ADAPTX_MAX_SEEDS], uint8_t* known_count) {
+    if (!node || !packed || !known_count ||
+        (packed_len != 6 && packed_len != 18) || packed_len > ADAPTX_ADDR_SIZE)
+        return -1;
     for (uint8_t i = 0; i < *known_count; i++) {
-        if (known_lens[i] == packed_len && memcmp(known[i], packed, packed_len) == 0) return;
+        if (known_lens[i] == packed_len && memcmp(known[i], packed, packed_len) == 0)
+            return 0;
     }
-    if (*known_count >= ADAPTX_MAX_SEEDS || packed_len > ADAPTX_ADDR_SIZE) return;
-    memset(known[*known_count], 0, ADAPTX_ADDR_SIZE);
-    memcpy(known[*known_count], packed, packed_len);
-    known_lens[*known_count] = packed_len;
+    if (*known_count >= ADAPTX_MAX_SEEDS) return -1;
+    uint8_t slot = *known_count;
+    memset(known[slot], 0, ADAPTX_ADDR_SIZE);
+    memcpy(known[slot], packed, packed_len);
+    known_lens[slot] = packed_len;
+    int32_t added = adaptx_add_seed(node, packed, packed_len);
+    if (added <= 0) {
+        memset(known[slot], 0, ADAPTX_ADDR_SIZE);
+        known_lens[slot] = 0;
+        return -1;
+    }
     (*known_count)++;
-    adaptx_add_seed(node, packed, packed_len);
+    return 1;
 }
 
 #if CONFIG_ADAPTX_LAN_DISCOVERY
@@ -563,14 +575,11 @@ static void adaptx_task(void* pvParameters) {
 
     /* STUN is sent and received on this exact AdaptX UDP socket. The mapped
      * endpoint below is the only endpoint ever published to the tracker. */
-    struct sockaddr_storage stun_addr;
-    socklen_t stun_addr_len = 0;
     uint8_t packed_stun[ADAPTX_ADDR_SIZE];
     uint8_t packed_stun_len = 0;
     if (!parse_ip_literal(CONFIG_ADAPTX_STUN_SERVER_IP, CONFIG_ADAPTX_STUN_SERVER_PORT, packed_stun, &packed_stun_len)) {
         ESP_LOGE(TAG, "Invalid STUN address: %s", CONFIG_ADAPTX_STUN_SERVER_IP);
     } else {
-        stun_addr_len = packed_to_sockaddr(packed_stun, packed_stun_len, sock_is_v6, &stun_addr);
         int32_t stun_result = adaptx_ice_set_stun_server(node, packed_stun, packed_stun_len);
         (void)adaptx_ice_enable(node, 1);
         if (stun_result > 0)
@@ -626,17 +635,23 @@ static void adaptx_task(void* pvParameters) {
                                (struct sockaddr*)&from_addr, &from_len);
 
         if (rx_len >= 20 && is_stun_packet(rx_buf, rx_len)) {
+            uint8_t previous[ADAPTX_ADDR_SIZE] = {0};
+            int32_t previous_len = adaptx_ice_get_srflx(node, previous, sizeof(previous));
             int32_t stun_ok = adaptx_ice_on_packet(node, rx_buf, (uint16_t)rx_len, now_ms);
             if (stun_ok > 0) {
                 uint8_t mapped[ADAPTX_ADDR_SIZE];
                 int32_t mlen = adaptx_ice_get_srflx(node, mapped, sizeof(mapped));
+                bool changed = previous_len != mlen ||
+                    (mlen > 0 && memcmp(previous, mapped, (size_t)mlen) != 0);
                 if (mlen == 6) {
-                    ESP_LOGI(TAG, "STUN mapped IPv4: %u.%u.%u.%u:%u",
+                    ESP_LOGI(TAG, "STUN mapped IPv4: %u.%u.%u.%u:%u%s",
                              mapped[0], mapped[1], mapped[2], mapped[3],
-                             ((unsigned)mapped[4] << 8) | mapped[5]);
+                             ((unsigned)mapped[4] << 8) | mapped[5],
+                             changed ? " (NEW/CHANGED mapping)" : " (refreshed)");
                 } else if (mlen == 18) {
-                    ESP_LOGI(TAG, "STUN mapped IPv6 endpoint (port %u)",
-                             ((unsigned)mapped[16] << 8) | mapped[17]);
+                    ESP_LOGI(TAG, "STUN mapped IPv6 endpoint (port %u)%s",
+                             ((unsigned)mapped[16] << 8) | mapped[17],
+                             changed ? " (NEW/CHANGED mapping)" : " (refreshed)");
                 }
             }
         } else if (rx_len >= 12) {
@@ -664,8 +679,8 @@ static void adaptx_task(void* pvParameters) {
                 endpoint6_len = 18;
             }
 #endif
-            if (endpoint4_len || endpoint6_len) {
-                if (!tracker_start_attempted) {
+            if (!tracker_start_attempted) {
+                if (endpoint4_len || endpoint6_len) {
                     tracker_start_attempted = true;
                     tracker_started = adaptx_tracker_start(node_id, tracker_peer_queue,
                         endpoint4_len ? endpoint4 : NULL, endpoint4_len,
@@ -673,25 +688,53 @@ static void adaptx_task(void* pvParameters) {
                     if (tracker_started)
                         ESP_LOGI(TAG, "Tracker bootstrap started (IPv4=%s IPv6=%s)",
                                  endpoint4_len ? "yes" : "no", endpoint6_len ? "yes" : "no");
-                } else if (tracker_started) {
-                    adaptx_tracker_update_endpoints(endpoint4_len ? endpoint4 : NULL, endpoint4_len,
-                        endpoint6_len ? endpoint6 : NULL, endpoint6_len);
                 }
+            } else if (tracker_started) {
+                /* Also publish endpoint loss; the Tracker task must unregister
+                 * the previous STUN endpoint instead of keeping a stale peer. */
+                adaptx_tracker_update_endpoints(endpoint4_len ? endpoint4 : NULL, endpoint4_len,
+                    endpoint6_len ? endpoint6 : NULL, endpoint6_len);
             }
 
             uint8_t tracker_item[19];
+            uint16_t tracker_dequeued = 0, tracker_added = 0;
+            uint16_t tracker_duplicates = 0, tracker_rejected = 0;
             while (xQueueReceive(tracker_peer_queue, tracker_item, 0) == pdTRUE) {
+                tracker_dequeued++;
                 uint8_t peer_len = tracker_item[0];
-                if (peer_len != 6 && peer_len != 18) continue;
-                uint8_t *tracker_peer = tracker_item + 1;
-                uint8_t before = known_seed_count;
-                add_seed_once(node, tracker_peer, peer_len, known_seed_addrs, known_seed_lens, &known_seed_count);
-                if (known_seed_count != before) {
-                    if (peer_len == 6)
-                        ESP_LOGI(TAG, "Tracker IPv4 peer: %u.%u.%u.%u:%u", tracker_peer[0], tracker_peer[1], tracker_peer[2], tracker_peer[3], ((unsigned)tracker_peer[4] << 8) | tracker_peer[5]);
-                    else
-                        ESP_LOGI(TAG, "Tracker IPv6 peer discovered (port %u)", ((unsigned)tracker_peer[16] << 8) | tracker_peer[17]);
+                if (peer_len != 6 && peer_len != 18) {
+                    tracker_rejected++;
+                    ESP_LOGW(TAG, "Tracker queue item has invalid address length=%u", (unsigned)peer_len);
+                    continue;
                 }
+                uint8_t *tracker_peer = tracker_item + 1;
+                int seed_result = add_seed_once(node, tracker_peer, peer_len,
+                                                known_seed_addrs, known_seed_lens, &known_seed_count);
+                if (seed_result == 1) {
+                    tracker_added++;
+                    if (peer_len == 6)
+                        ESP_LOGI(TAG, "Tracker candidate added: %u.%u.%u.%u:%u seeds=%u",
+                                 tracker_peer[0], tracker_peer[1], tracker_peer[2], tracker_peer[3],
+                                 ((unsigned)tracker_peer[4] << 8) | tracker_peer[5],
+                                 (unsigned)known_seed_count);
+                    else
+                        ESP_LOGI(TAG, "Tracker IPv6 candidate added: port=%u seeds=%u",
+                                 ((unsigned)tracker_peer[16] << 8) | tracker_peer[17],
+                                 (unsigned)known_seed_count);
+                } else if (seed_result == 0) {
+                    tracker_duplicates++;
+                } else {
+                    tracker_rejected++;
+                    ESP_LOGW(TAG, "Tracker candidate rejected: len=%u seed_count=%u",
+                             (unsigned)peer_len, (unsigned)known_seed_count);
+                }
+            }
+            if (tracker_dequeued > 0) {
+                ESP_LOGI(TAG,
+                         "Tracker queue drained: items=%u added=%u duplicates=%u rejected=%u seeds=%u",
+                         (unsigned)tracker_dequeued, (unsigned)tracker_added,
+                         (unsigned)tracker_duplicates, (unsigned)tracker_rejected,
+                         (unsigned)known_seed_count);
             }
         }
 #endif
@@ -745,23 +788,21 @@ static void adaptx_task(void* pvParameters) {
         }
 #endif
 
-        /* 2. Tick */
+        /* 2. Tracker candidates must enter the real JOIN bootstrap path.
+         * Fast Rejoin can leave the node ONLINE with cached neighbors; without
+         * this call newly announced Tracker peers only receive NAT probes and
+         * never receive JOIN from the ESP32 node. */
+        (void)adaptx_bootstrap_step(node, now_ms);
         adaptx_tick(node, now_ms);
 
-        /* Keep the STUN UDP mapping alive on the same socket. The core's
-         * normal tick handles initial gathering; this explicit call handles
-         * re-binding after ICE reaches CONNECTED. */
-        uint8_t stun_request[32];
-        int32_t stun_request_len = adaptx_ice_prepare_request(
-            node, now_ms, stun_request, sizeof(stun_request));
-        if (stun_request_len > 0) {
-            int sent = sendto(sock, stun_request, (size_t)stun_request_len, 0,
-                              (struct sockaddr*)&stun_addr, stun_addr_len);
-            if (sent != stun_request_len && errno != EAGAIN && errno != EWOULDBLOCK)
-                ESP_LOGW(TAG, "STUN keepalive send failed: %d", errno);
-        }
+        /* Keep the STUN UDP mapping alive on the same socket. The common
+         * ICE state machine queues refreshes and retries lost responses. */
+        int32_t stun_keepalive = adaptx_ice_keepalive(node, now_ms);
+        if (stun_keepalive > 0)
+            ESP_LOGI(TAG, "STUN Binding Request queued on AdaptX UDP socket");
 
         /* 3. Poll outgoing → send via UDP (dual-stack IPv4/IPv6) */
+        static uint32_t join_tx_diag_count = 0;
         while (adaptx_poll_outgoing(node, &out_pkt)) {
             struct sockaddr_storage dest_addr;
             socklen_t dest_len = packed_to_sockaddr(out_pkt.addr, out_pkt.addr_len, sock_is_v6, &dest_addr);
@@ -769,6 +810,21 @@ static void adaptx_task(void* pvParameters) {
 
             int sent = sendto(sock, out_pkt.data, out_pkt.data_len, 0,
                               (struct sockaddr*)&dest_addr, dest_len);
+            if (out_pkt.data_len > 0 && out_pkt.data[0] == ADAPTX_MSG_JOIN &&
+                join_tx_diag_count < 48) {
+                join_tx_diag_count++;
+                if (out_pkt.addr_len == 6) {
+                    ESP_LOGI(TAG, "UDP JOIN TX #%u -> %u.%u.%u.%u:%u result=%d errno=%d",
+                             (unsigned)join_tx_diag_count,
+                             out_pkt.addr[0], out_pkt.addr[1], out_pkt.addr[2], out_pkt.addr[3],
+                             ((unsigned)out_pkt.addr[4] << 8) | out_pkt.addr[5],
+                             sent, sent < 0 ? errno : 0);
+                } else {
+                    ESP_LOGI(TAG, "UDP JOIN TX #%u addr_len=%u result=%d errno=%d",
+                             (unsigned)join_tx_diag_count, (unsigned)out_pkt.addr_len,
+                             sent, sent < 0 ? errno : 0);
+                }
+            }
             if (sent < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
                 ESP_LOGW(TAG, "UDP send failed: %d", errno);
             }
@@ -791,7 +847,8 @@ static void adaptx_task(void* pvParameters) {
             }
 
             log_memory_snapshot("runtime");
-            ESP_LOGI(TAG, "[%lus] state=%s nb=%d sent=%lu recv=%lu fwd=%lu route=%lu/%lu",
+            UBaseType_t stack_free = uxTaskGetStackHighWaterMark(NULL);
+            ESP_LOGI(TAG, "[%lus] state=%s nb=%d sent=%lu recv=%lu fwd=%lu route=%lu/%lu stack_free=%uB",
                      (unsigned long)(stats.uptime_sec),
                      state_str,
                      stats.neighbor_count,
@@ -799,7 +856,8 @@ static void adaptx_task(void* pvParameters) {
                      (unsigned long)stats.packets_received,
                      (unsigned long)stats.packets_forwarded,
                      (unsigned long)stats.routes_success,
-                     (unsigned long)(stats.routes_success + stats.routes_failed));
+                     (unsigned long)(stats.routes_success + stats.routes_failed),
+                     (unsigned)stack_free);
         }
 
         /* v9: Periodically persist top direct/relay peers for <200ms Fast Rejoin */
@@ -809,29 +867,20 @@ static void adaptx_task(void* pvParameters) {
                 last_nvs_save_ms = now_ms;
                 nvs_save_rejoin(node);
             }
-            /* v9b: skip ~45KB TLS tracker announces when already well-connected */
-            if (tracker_started) {
-                adaptx_tracker_set_paused(stats.neighbor_count >= 4);
-            }
         }
 
-        /* v9: Event-driven select() instead of 10ms busy loop — enables Wi-Fi Modem Sleep */
-        fd_set rfds;
-        FD_ZERO(&rfds);
-        FD_SET(sock, &rfds);
-        int max_fd = sock;
-#if CONFIG_ADAPTX_LAN_DISCOVERY
-        if (lan_sock >= 0) {
-            FD_SET(lan_sock, &rfds);
-            if (lan_sock > max_fd) max_fd = lan_sock;
-        }
-#endif
+        /* Tracker is only a bootstrap entry point. Stop querying it once a
+         * live neighbor exists; resume bootstrap only after losing all peers. */
         adaptx_get_stats(node, &stats);
-        struct timeval tv = {
-            .tv_sec = 0,
-            .tv_usec = (stats.state == ADAPTX_STATE_ONLINE && stats.neighbor_count >= 2) ? 150000 : 25000
-        };
-        (void)select(max_fd + 1, &rfds, NULL, NULL, &tv);
+        if (tracker_started) {
+            adaptx_tracker_set_paused(stats.neighbor_count > 0);
+        }
+
+        /* Non-blocking UDP socket: avoid the ESP-IDF VFS select semaphore path. */
+        TickType_t idle_ticks = pdMS_TO_TICKS(
+            (stats.state == ADAPTX_STATE_ONLINE && stats.neighbor_count >= 2) ? 150 : 25);
+        if (idle_ticks == 0) idle_ticks = 1;
+        vTaskDelay(idle_ticks);
     }
 }
 
@@ -840,6 +889,10 @@ static void adaptx_task(void* pvParameters) {
  * ═══════════════════════════════════════════ */
 
 void app_main(void) {
+    /* Temporary Tracker connection diagnostics. */
+    esp_log_level_set("esp-tls", ESP_LOG_DEBUG);
+    esp_log_level_set("esp-tls-mbedtls", ESP_LOG_DEBUG);
+    esp_log_level_set("HTTP_CLIENT", ESP_LOG_DEBUG);
     ESP_LOGI(TAG, "╔════════════════════════════════════╗");
     ESP_LOGI(TAG, "║  ADAPT-X Node for ESP32            ║");
     ESP_LOGI(TAG, "╚════════════════════════════════════╝");
@@ -858,11 +911,11 @@ void app_main(void) {
         return;
     }
 
-    /* v9: Allow Wi-Fi Modem Sleep between select() wakeups to cut ESP32 idle power */
+    /* Allow Wi-Fi Modem Sleep while the non-blocking UDP task polls with vTaskDelay. */
     (void)esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
 
-    /* Start ADAPT-X task (8KB stack) */
-    BaseType_t task_result = xTaskCreate(adaptx_task, "adaptx", 8192, NULL, 5, NULL);
+    /* Main networking task owns RX buffers and tracker peer state: reserve 16KB. */
+    BaseType_t task_result = xTaskCreate(adaptx_task, "adaptx", 16384, NULL, 5, NULL);
     if (task_result != pdPASS) {
         ESP_LOGE(TAG, "Failed to create ADAPT-X task (heap=%u)", (unsigned)esp_get_free_heap_size());
     }

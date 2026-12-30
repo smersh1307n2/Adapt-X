@@ -443,7 +443,9 @@ typedef struct {
     uint8_t  retries;
     uint8_t  pad0;
     uint32_t last_step_ms;
-    uint32_t last_keepalive_ms; /* NAT keep-alive timer */
+    uint32_t last_keepalive_ms; /* last successful STUN response */
+    uint32_t stun_pending_since_ms;
+    uint8_t  stun_retry_count;
     uint8_t  srflx_addr[ADAPTX_ADDR_SIZE];
     uint8_t  srflx_len;
     uint8_t  relay_addr[ADAPTX_ADDR_SIZE];
@@ -456,7 +458,7 @@ typedef struct {
 
 /* NAT keep-alive interval — may be overridden by adapt_x_config.h per platform */
 #ifndef ADAPTX_KEEPALIVE_INTERVAL_MS
-#define ADAPTX_KEEPALIVE_INTERVAL_MS  25000  /* 25s — well within 30s NAT timeout */
+#define ADAPTX_KEEPALIVE_INTERVAL_MS  15000  /* 15s — conservative UDP NAT mapping refresh */
 #endif
 
 /* === Routing result === */

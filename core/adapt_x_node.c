@@ -974,6 +974,12 @@ int32_t adaptx_add_seed(adaptx_node_t* node, const uint8_t* addr, uint8_t addr_l
     memcpy(node->seed_addrs[node->seed_count], addr, len);
     node->seed_addr_lens[node->seed_count] = len;
     node->seed_count++;
+
+    /* A newly discovered candidate must wake bootstrap even when this node
+     * already has cached neighbors. Otherwise Tracker peers are never tried
+     * after Fast Rejoin puts the node ONLINE. */
+    node->bootstrap_last_ms = 0;
+    node->bootstrap_retries = 0;
     return 1;
 }
 #define ADAPTX_SEED_PROBE_BATCH 2u
@@ -4154,32 +4160,50 @@ int32_t adaptx_ice_set_stun_server(adaptx_node_t* node, const uint8_t* addr, uin
     return len;
 }
 
+#define ADAPTX_STUN_RESPONSE_TIMEOUT_MS 3000u
+#define ADAPTX_STUN_RETRY_BASE_MS       1000u
+#define ADAPTX_STUN_RETRY_MAX_MS        8000u
+
 int32_t adaptx_ice_prepare_request(adaptx_node_t* node, uint32_t now_ms,
                                    uint8_t* out, uint16_t max_len) {
-    if (!node->ice.enabled || node->ice.stun_len == 0) return 0;
-    if (node->ice.stun_pending) return 0; /* wait for response */
-    if ((now_ms - node->ice.last_step_ms) < 1000) return 0; /* 1s pace */
+    if (!node || !out || !node->ice.enabled || node->ice.stun_len == 0) return 0;
 
-    /* NAT re-bind: even after CONNECTED, re-send STUN every KEEPALIVE_INTERVAL to
-     * prevent NAT mapping from expiring (TTL typically 30-180s for UDP). */
-    if (node->ice.state == ADAPTX_ICE_CONNECTED) {
-        uint32_t since_keepalive = now_ms - node->ice.last_keepalive_ms;
-        if (since_keepalive < ADAPTX_KEEPALIVE_INTERVAL_MS) return 0;
-        /* Force re-bind: reset to GATHER so srflx response updates reflexive addr */
-        node->ice.state = ADAPTX_ICE_GATHER;
-        node->ice.last_keepalive_ms = now_ms;
+    /* A lost STUN response must never freeze discovery forever. Retire the
+     * transaction after a bounded timeout, then retry with capped backoff. */
+    if (node->ice.stun_pending) {
+        if ((uint32_t)(now_ms - node->ice.stun_pending_since_ms) <
+            ADAPTX_STUN_RESPONSE_TIMEOUT_MS)
+            return 0;
+        node->ice.stun_pending = 0;
+        if (node->ice.stun_retry_count < 4) node->ice.stun_retry_count++;
     }
 
-    /* Transaction ID = node_id xor time */
-    uint64_t mix = (node->node_id.lo ^ node->node_id.hi) ^ ((uint64_t)now_ms << 32);
-    for (uint8_t i = 0; i < 12; i++) {
+    uint32_t retry_delay = ADAPTX_STUN_RETRY_BASE_MS;
+    if (node->ice.stun_retry_count > 0) {
+        uint8_t shift = node->ice.stun_retry_count > 3 ? 3 : node->ice.stun_retry_count;
+        retry_delay <<= shift;
+        if (retry_delay > ADAPTX_STUN_RETRY_MAX_MS)
+            retry_delay = ADAPTX_STUN_RETRY_MAX_MS;
+    }
+    if ((uint32_t)(now_ms - node->ice.last_step_ms) < retry_delay) return 0;
+
+    /* Once connected, refresh the same UDP socket's NAT mapping every 15s.
+     * last_keepalive_ms is updated only by a valid STUN response, not by an
+     * attempted send; otherwise a lost response could silently stop refreshes. */
+    if (node->ice.state == ADAPTX_ICE_CONNECTED &&
+        (uint32_t)(now_ms - node->ice.last_keepalive_ms) < ADAPTX_KEEPALIVE_INTERVAL_MS)
+        return 0;
+
+    uint64_t mix = (node->node_id.lo ^ node->node_id.hi) ^ ((uint64_t)now_ms << 32) ^
+                   ((uint64_t)node->ice.stun_retry_count << 17);
+    for (uint8_t i = 0; i < 12; i++)
         node->ice.stun_txid[i] = (uint8_t)(mix >> ((i & 7) * 8));
-    }
 
     int32_t slen = adaptx_stun_build_binding_request(out, max_len, node->ice.stun_txid);
     if (slen <= 0) return -1;
 
     node->ice.last_step_ms = now_ms;
+    node->ice.stun_pending_since_ms = now_ms;
     node->ice.stun_pending = 1;
     node->ice.state = ADAPTX_ICE_GATHER;
     return slen;
@@ -4233,7 +4257,10 @@ int32_t adaptx_ice_on_packet(adaptx_node_t* node, const uint8_t* data, uint16_t 
         node->nat.nat_status = ADAPTX_FLAG_NAT_FULL;
         node->ice.state = ADAPTX_ICE_CONNECTED;
         node->ice.stun_pending = 0;
+        node->ice.stun_pending_since_ms = 0;
+        node->ice.stun_retry_count = 0;
         node->ice.last_step_ms = now_ms;
+        node->ice.last_keepalive_ms = now_ms;
         return 1;
     }
     return 0;
