@@ -79,4 +79,26 @@ config ADAPTX_TRACKER_SWARM_ID
     help
         Must be identical on all nodes that should discover one another.
 
+config ADAPTX_MQTT_ENABLE
+    bool "Enable MQTT bootstrap (primary rendezvous)"
+    default y
+    help
+        Zero-server MQTT 3.1.1 bootstrap using 30 retained slots with LWT
+        auto-cleanup and simultaneous UDP NAT punch signaling. Works alongside
+        the BitTorrent tracker fallback.
+
+config ADAPTX_MQTT_URI
+    string "Primary MQTT broker URI"
+    default "mqtts://broker.hivemq.com:8883"
+
+config ADAPTX_MQTT_FALLBACK_URI
+    string "Fallback MQTT broker URI"
+    default "mqtts://broker.emqx.io:8883"
+
+config ADAPTX_MQTT_SWARM_ID
+    string "AdaptX MQTT network ID"
+    default "adaptx-public-v1"
+    help
+        Must match TrackerSwarmId on all nodes that should discover one another.
+
 endmenu

@@ -72,4 +72,11 @@ public sealed class AdaptXNodeOptions
     // Opt-in diagnostic override; 0 follows the tracker-provided interval.
     // Values below 60 are ignored to avoid excessive public tracker requests.
     public int TrackerRefreshIntervalOverrideSeconds { get; init; } = 0;
+
+    // MQTT bootstrap (primary zero-server rendezvous with 30 retained slots,
+    // LWT auto-cleanup on abrupt disconnect, and simultaneous NAT punch signaling).
+    // Works alongside BitTorrent tracker fallback.
+    public bool MqttBootstrapEnabled { get; init; } = true;
+    public List<string> MqttBrokers { get; } = ["broker.hivemq.com:8883", "broker.emqx.io:8883"];
+    public bool MqttUseTls { get; init; } = true;
 }

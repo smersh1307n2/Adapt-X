@@ -108,6 +108,7 @@ public sealed class AdaptXNode : IAsyncDisposable
     private IPEndPoint? _lastTrackerAttemptEndpoint;
     private readonly SemaphoreSlim _trackerBootstrapLock = new(1, 1);
     private Task? _trackerRefreshTask;
+    private MqttBootstrapClient? _mqttBootstrap;
     private IPEndPoint? _localEndpoint;
     private DateTime _lastLanBeacon = DateTime.MinValue.AddSeconds(1); // send first beacon immediately
     private readonly bool _cryptoEnabled;
@@ -346,12 +347,55 @@ public sealed class AdaptXNode : IAsyncDisposable
         foreach (var seed in seeds)
             AddSeed(seed);
 
-        // Tracker is the primary public endpoint rendezvous. Optional legacy
-        // beacon discovery remains independent and never carries AdaptX payloads.
+        // Start MQTT bootstrap immediately (does NOT wait for STUN to read slots
+        // or receive NAT punch signals). BitTorrent tracker remains as fallback.
+        StartMqttBootstrap();
         await BootstrapViaTrackerAsync(ct).ConfigureAwait(false);
 
         if (_options.BeaconUrl != null)
             await BeaconFetchPeersAsync().ConfigureAwait(false);
+    }
+
+    private void StartMqttBootstrap()
+    {
+        if (!_options.MqttBootstrapEnabled || _udp == null || _isHttpTransport || _mqttBootstrap != null)
+            return;
+
+        _mqttBootstrap = new MqttBootstrapClient(
+            _options.MqttBrokers,
+            _options.MqttUseTls,
+            _options.TrackerSwarmId,
+            _nodeId,
+            getPublicEndpoint: () => _publicEndpoint,
+            onPeerDiscovered: ep => AddTrackerSeeds([ep]),
+            onPunchSignal: (ep, fromId) =>
+            {
+                Console.WriteLine($"[MQTT] Punch signal from {fromId} ({ep}) — sending UDP PING");
+                SendDirectProbePing(ep);
+                AddTrackerSeeds([ep]);
+            });
+        _mqttBootstrap.Start();
+    }
+
+    private void SendDirectProbePing(IPEndPoint target)
+    {
+        if (_udp == null) return;
+        try
+        {
+            byte[] ping;
+            int pingLen;
+            uint ts = NowMs();
+            lock (_coreLock)
+            {
+                int pingPtr = _wireBuf + _wireBufSize - 80;
+                pingLen = _core.WireWritePing(
+                    pingPtr, 80, (uint)(_nodeId & 0xFFFFFFFF), ts, _nodeId);
+                if (pingLen <= 0) return;
+                ping = _core.ReadBytes(pingPtr, pingLen);
+            }
+            _udp.Send(ping, pingLen, target);
+        }
+        catch { /* ignore transient send errors */ }
     }
 
     private async Task BootstrapViaTrackerAsync(CancellationToken ct)
@@ -1039,6 +1083,11 @@ public sealed class AdaptXNode : IAsyncDisposable
         if (_lanRxLoop != null)
         {
             try { await _lanRxLoop.ConfigureAwait(false); } catch { /* ignore */ }
+        }
+        if (_mqttBootstrap != null)
+        {
+            try { await _mqttBootstrap.DisposeAsync().ConfigureAwait(false); } catch { /* ignore */ }
+            _mqttBootstrap = null;
         }
         if (_trackerRefreshTask != null)
         {

@@ -78,6 +78,7 @@ static void nvs_save_rejoin(const adaptx_node_t* node) {
 }
 #include "adaptx_tracker.h"
 #include "adaptx_candidates.h"
+#include "adaptx_mqtt_bootstrap.h"
 #include "freertos/queue.h"
 
 /* ═══════════════════════════════════════════
@@ -133,6 +134,18 @@ static void nvs_save_rejoin(const adaptx_node_t* node) {
 #endif
 #ifndef CONFIG_ADAPTX_TRACKER_ENABLE
 #define CONFIG_ADAPTX_TRACKER_ENABLE 0
+#endif
+#ifndef CONFIG_ADAPTX_MQTT_ENABLE
+#define CONFIG_ADAPTX_MQTT_ENABLE 0
+#endif
+#ifndef CONFIG_ADAPTX_MQTT_URI
+#define CONFIG_ADAPTX_MQTT_URI "mqtts://broker.hivemq.com:8883"
+#endif
+#ifndef CONFIG_ADAPTX_MQTT_FALLBACK_URI
+#define CONFIG_ADAPTX_MQTT_FALLBACK_URI "mqtts://broker.emqx.io:8883"
+#endif
+#ifndef CONFIG_ADAPTX_MQTT_SWARM_ID
+#define CONFIG_ADAPTX_MQTT_SWARM_ID "adaptx-public-v1"
 #endif
 
 #ifndef CONFIG_ADAPTX_LAN_DISCOVERY
@@ -590,15 +603,35 @@ static void adaptx_task(void* pvParameters) {
             ESP_LOGW(TAG, "Failed to configure STUN: %ld", (long)stun_result);
     }
 
-#if CONFIG_ADAPTX_TRACKER_ENABLE
+#if CONFIG_ADAPTX_TRACKER_ENABLE || CONFIG_ADAPTX_MQTT_ENABLE
     static adaptx_candidate_pool_t s_tracker_candidates;
     adaptx_candidates_init(&s_tracker_candidates);
     QueueHandle_t tracker_peer_queue = xQueueCreate(ADAPTX_CAND_MAX, 19);
-    bool tracker_started = false;
-    bool tracker_start_attempted = false;
     uint32_t last_cand_probe_ms = 0;
     if (tracker_peer_queue == NULL)
-        ESP_LOGW(TAG, "Tracker peer queue allocation failed; tracker bootstrap disabled");
+        ESP_LOGW(TAG, "Bootstrap peer queue allocation failed");
+#endif
+#if CONFIG_ADAPTX_TRACKER_ENABLE
+    bool tracker_started = false;
+    bool tracker_start_attempted = false;
+#endif
+#if CONFIG_ADAPTX_MQTT_ENABLE
+    QueueHandle_t mqtt_punch_queue = xQueueCreate(16, 19);
+    bool mqtt_started = false;
+    uint32_t last_mqtt_step_ms = 0;
+    /* Start MQTT immediately — do NOT wait for STUN so we can read slots and
+     * receive simultaneous NAT punch signals right away. */
+    if (tracker_peer_queue != NULL) {
+        mqtt_started = adaptx_mqtt_start(
+            node_id, CONFIG_ADAPTX_MQTT_SWARM_ID,
+            CONFIG_ADAPTX_MQTT_URI, CONFIG_ADAPTX_MQTT_FALLBACK_URI,
+            tracker_peer_queue, mqtt_punch_queue);
+        if (mqtt_started) {
+            ESP_LOGI(TAG, "MQTT bootstrap enabled (primary=%s)", CONFIG_ADAPTX_MQTT_URI);
+        } else {
+            ESP_LOGW(TAG, "MQTT bootstrap failed to start; falling back to tracker/LAN");
+        }
+    }
 #endif
 
 #if CONFIG_ADAPTX_LAN_DISCOVERY
@@ -662,7 +695,7 @@ static void adaptx_task(void* pvParameters) {
             uint8_t packed_from[ADAPTX_ADDR_SIZE];
             uint8_t packed_from_len = sockaddr_to_packed(&from_addr, packed_from);
             if (packed_from_len > 0) {
-#if CONFIG_ADAPTX_TRACKER_ENABLE
+#if CONFIG_ADAPTX_TRACKER_ENABLE || CONFIG_ADAPTX_MQTT_ENABLE
                 if (rx_len >= 49 && rx_buf[0] == ADAPTX_MSG_PONG) {
                     uint32_t echoed_ts = ((uint32_t)rx_buf[20] << 24) |
                                          ((uint32_t)rx_buf[21] << 16) |
@@ -684,8 +717,47 @@ static void adaptx_task(void* pvParameters) {
             }
         }
 
-#if CONFIG_ADAPTX_TRACKER_ENABLE
+#if CONFIG_ADAPTX_MQTT_ENABLE
+        if (mqtt_started) {
+            uint8_t mqtt_ep4[6];
+            uint8_t mqtt_ep4_len = (uint8_t)adaptx_ice_get_srflx(node, mqtt_ep4, sizeof(mqtt_ep4));
+            if (mqtt_ep4_len == 6) {
+                adaptx_mqtt_update_endpoint(mqtt_ep4, mqtt_ep4_len);
+            }
+            if (now_ms - last_mqtt_step_ms >= 500u) {
+                last_mqtt_step_ms = now_ms;
+                adaptx_mqtt_step(now_ms);
+            }
+            if (mqtt_punch_queue != NULL) {
+                uint8_t punch_item[19];
+                while (xQueueReceive(mqtt_punch_queue, punch_item, 0) == pdTRUE) {
+                    if (punch_item[0] != 6) continue;
+                    uint8_t *p_ep = punch_item + 1;
+                    (void)adaptx_candidates_add(&s_tracker_candidates, p_ep, 6, now_ms);
+                    uint8_t ping_buf[64];
+                    uint32_t src_id = (uint32_t)(node_id & 0xFFFFFFFFu) ^
+                                      (uint32_t)(node_id >> 32);
+                    int32_t ping_len = adaptx_wire_write_ping(
+                        ping_buf, sizeof(ping_buf), src_id, now_ms, node_id);
+                    if (ping_len > 0) {
+                        struct sockaddr_storage dest_addr;
+                        socklen_t dest_len = packed_to_sockaddr(p_ep, 6, sock_is_v6, &dest_addr);
+                        if (dest_len > 0) {
+                            (void)sendto(sock, ping_buf, (size_t)ping_len, 0,
+                                         (struct sockaddr*)&dest_addr, dest_len);
+                        }
+                    }
+                    ESP_LOGI(TAG, "MQTT punch PING TX -> %u.%u.%u.%u:%u",
+                             p_ep[0], p_ep[1], p_ep[2], p_ep[3],
+                             ((unsigned)p_ep[4] << 8) | p_ep[5]);
+                }
+            }
+        }
+#endif
+
+#if CONFIG_ADAPTX_TRACKER_ENABLE || CONFIG_ADAPTX_MQTT_ENABLE
         if (tracker_peer_queue != NULL) {
+#if CONFIG_ADAPTX_TRACKER_ENABLE
             uint8_t endpoint4[6], endpoint6[18];
             uint8_t endpoint4_len = (uint8_t)adaptx_ice_get_srflx(node, endpoint4, sizeof(endpoint4));
             if (endpoint4_len != 6) endpoint4_len = 0;
@@ -716,6 +788,7 @@ static void adaptx_task(void* pvParameters) {
                 adaptx_tracker_update_endpoints(endpoint4_len ? endpoint4 : NULL, endpoint4_len,
                     endpoint6_len ? endpoint6 : NULL, endpoint6_len);
             }
+#endif
 
             uint8_t tracker_item[19];
             uint16_t tracker_dequeued = 0, tracker_added = 0;
@@ -915,9 +988,11 @@ static void adaptx_task(void* pvParameters) {
         /* Tracker is only a bootstrap entry point. Pause it only once at least
          * one neighbor has confirmed bidirectional PONG reachability. */
         adaptx_get_stats(node, &stats);
+#if CONFIG_ADAPTX_TRACKER_ENABLE
         if (tracker_started) {
             adaptx_tracker_set_paused(adaptx_count_verified_neighbors(node) > 0);
         }
+#endif
 
         /* Non-blocking UDP socket: avoid the ESP-IDF VFS select semaphore path. */
         TickType_t idle_ticks = pdMS_TO_TICKS(
