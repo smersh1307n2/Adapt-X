@@ -31,7 +31,7 @@ internal sealed class MqttBootstrapClient : IAsyncDisposable
     private readonly string _swarmId;
     private readonly string _nodeIdHex;
     private readonly string _baseTopic;
-    private readonly Func<IPEndPoint?> _getPublicEndpoint;
+    private readonly Func<IPEndPoint?> _getAdvertisedEndpoint;
     private readonly Action<IPEndPoint> _onPeerDiscovered;
     private readonly Action<IPEndPoint, string> _onPunchSignal;
     private readonly CancellationTokenSource _cts = new();
@@ -51,7 +51,7 @@ internal sealed class MqttBootstrapClient : IAsyncDisposable
         bool useTls,
         string swarmId,
         ulong nodeId,
-        Func<IPEndPoint?> getPublicEndpoint,
+        Func<IPEndPoint?> getAdvertisedEndpoint,
         Action<IPEndPoint> onPeerDiscovered,
         Action<IPEndPoint, string> onPunchSignal)
     {
@@ -62,7 +62,7 @@ internal sealed class MqttBootstrapClient : IAsyncDisposable
         _swarmId = swarmId;
         _nodeIdHex = nodeId.ToString("X16", CultureInfo.InvariantCulture);
         _baseTopic = $"adaptx/v1/{swarmId}";
-        _getPublicEndpoint = getPublicEndpoint;
+        _getAdvertisedEndpoint = getAdvertisedEndpoint;
         _onPeerDiscovered = onPeerDiscovered;
         _onPunchSignal = onPunchSignal;
     }
@@ -230,7 +230,7 @@ internal sealed class MqttBootstrapClient : IAsyncDisposable
 
     private async Task MaybePublishOwnSlotAsync(Stream stream, int willSlot, DateTime now, CancellationToken ct)
     {
-        IPEndPoint? ep = _getPublicEndpoint();
+        IPEndPoint? ep = _getAdvertisedEndpoint();
         if (ep == null || ep.AddressFamily != AddressFamily.InterNetwork)
             return;
 
@@ -352,7 +352,7 @@ internal sealed class MqttBootstrapClient : IAsyncDisposable
                 {
                     _onPeerDiscovered(entry.Endpoint);
                     // Opportunistically signal simultaneous punch if we already know our public endpoint.
-                    IPEndPoint? myEp = _getPublicEndpoint();
+                    IPEndPoint? myEp = _getAdvertisedEndpoint();
                     if (myEp != null && myEp.AddressFamily == AddressFamily.InterNetwork)
                     {
                         _ = NotifyPunchAsync(entry.NodeIdHex, myEp, _cts.Token);

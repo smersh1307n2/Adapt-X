@@ -13,7 +13,7 @@ Console.Title = "ADAPT-X Demo";
 
 AdaptXLogger.Separator("ADAPT-X P2P Node — Demo Console");
 AdaptXLogger.Log(LogCategory.System, "Starting...");
-AdaptXLogger.Log(LogCategory.System, "Commands: demo | sockets | vnet-sock | vnet-discover | multihop | node | status | beacon | quit | help");
+AdaptXLogger.Log(LogCategory.System, "Commands: demo | sockets | vnet-sock | vnet-discover | multihop | node | send | sendnode | status | beacon | quit | help");
 
 var cts = new CancellationTokenSource();
 Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
@@ -23,7 +23,7 @@ Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
 // ═══════════════════════════════════════════
 DemoNode? activeNode = null;
 Task? statsTask = null;
-string? beaconUrl = null; // Tracker-only discovery; HTTPS Beacon is intentionally disabled.
+string? beaconUrl = null; // MQTT-only discovery; HTTPS Beacon is intentionally disabled.
 string? relayUrl = null;
 
 while (!cts.IsCancellationRequested)
@@ -74,7 +74,7 @@ while (!cts.IsCancellationRequested)
                 if (zcCount < 2) zcCount = 2;
                 if (zcCount > 50) zcCount = 50;
                 await DemoScenario.RunZeroConfigAsync(
-                    Enumerable.Range(0, 32).Select(i => (byte)(0xAD ^ i ^ 0x5A)).ToArray(),
+                    GetScenarioCryptoKey(),
                     zcCount,
                     cts.Token);
                 break;
@@ -91,7 +91,7 @@ while (!cts.IsCancellationRequested)
                 if (mhPairs < 1)   mhPairs = 1;
                 if (mhPairs > mhCount / 2) mhPairs = Math.Max(1, mhCount / 2);
                 await DemoScenario.RunMultiHopNodeIdAsync(
-                    Enumerable.Range(0, 32).Select(i => (byte)(0xAD ^ i ^ 0x5A)).ToArray(),
+                    GetScenarioCryptoKey(),
                     mhCount, mhPairs,
                     cts.Token);
                 break;
@@ -137,6 +137,14 @@ while (!cts.IsCancellationRequested)
                 }
                 string msg = string.Join(' ', parts[2..]);
                 await activeNode.SendAsync((destHoloLo, destHoloHi), msg);
+                break;
+
+            case "sendnode":
+                if (activeNode == null) { PrintNoNode(); break; }
+                if (parts.Length < 3) { AdaptXLogger.Log(LogCategory.System, "Usage: sendnode <node_id_hex> <message>"); break; }
+                ulong targetNodeId = Convert.ToUInt64(parts[1].TrimStart('0', 'x', 'X'), 16);
+                string nodeMessage = string.Join(' ', parts[2..]);
+                await activeNode.SendToNodeAsync(targetNodeId, nodeMessage);
                 break;
 
             case "broadcast":
@@ -318,9 +326,19 @@ AdaptXLogger.Log(LogCategory.System, "Goodbye.");
 // Helpers
 // ═══════════════════════════════════════════
 
+static byte[] GetScenarioCryptoKey()
+{
+    string? keyHex = Environment.GetEnvironmentVariable("ADAPTX_CRYPTO_KEY");
+    if (string.IsNullOrWhiteSpace(keyHex))
+        return System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
+    if (keyHex.Length != 64)
+        throw new ArgumentException("ADAPTX_CRYPTO_KEY must contain exactly 64 hexadecimal characters.");
+    return Convert.FromHexString(keyHex);
+}
+
 static DemoNode CreateInteractiveNode(string[] parts, string? beaconUrl = null, string? relayUrl = null)
 {
-    // Keep the default desktop identity stable across restarts so the Tracker
+    // Keep the default desktop identity stable across restarts
     // updates one peer record instead of accumulating stale peer_id entries.
     // Pass an explicit nodeId when running multiple independent nodes as one user.
     bool hasExplicitNodeId = parts.Length > 1 &&
@@ -331,38 +349,42 @@ static DemoNode CreateInteractiveNode(string[] parts, string? beaconUrl = null, 
         : LoadOrCreateDesktopNodeId();
     int port = parts.Length > 2 ? int.Parse(parts[2]) : 9000;
 
-    byte[] key;
+    byte[]? key = null;
     if (parts.Length > 3)
     {
-        string keyHex = parts[3].PadRight(64, '0')[..64];
-        key = Enumerable.Range(0, 32).Select(i => Convert.ToByte(keyHex.Substring(i * 2, 2), 16)).ToArray();
+        string keyHex = parts[3];
+        if (keyHex.Length != 64)
+            throw new ArgumentException("Crypto key must be exactly 64 hexadecimal characters.");
+        key = Convert.FromHexString(keyHex);
     }
     else
     {
-        key = Enumerable.Range(0, 32).Select(i => (byte)(0xAD ^ i ^ 0x5A)).ToArray();
+        string? keyHex = Environment.GetEnvironmentVariable("ADAPTX_CRYPTO_KEY");
+        if (!string.IsNullOrWhiteSpace(keyHex))
+        {
+            if (keyHex.Length != 64)
+                throw new ArgumentException("ADAPTX_CRYPTO_KEY must contain exactly 64 hexadecimal characters.");
+            key = Convert.FromHexString(keyHex);
+        }
     }
 
     // Relay is only enabled when explicitly requested via "relay <url>" command.
-    // LAN multicast can be disabled for isolated Tracker-only discovery tests.
+    // LAN multicast discovery is disabled for the MQTT-only experiment.
     bool isHttp = relayUrl != null;
-    bool lanDiscoveryEnabled = !string.Equals(
-        Environment.GetEnvironmentVariable("ADAPTX_LAN_DISCOVERY"), "0", StringComparison.Ordinal);
 
     var opts = new AdaptXNodeOptions
     {
         NodeId              = nodeId,
         BindPort            = port,
-        CryptoKey           = key,
-        LanDiscoveryEnabled = lanDiscoveryEnabled,
+        CryptoKey           = string.Equals(Environment.GetEnvironmentVariable("ADAPTX_DISABLE_CRYPTO"), "1", StringComparison.Ordinal) ? null : key,
+        LanDiscoveryEnabled = false,
         StunServerHost      = "141.147.40.125",
         StunServerPort      = 3478,
         Transport           = isHttp ? AdaptXTransport.Http : AdaptXTransport.Udp,
         HttpRelayUrl        = relayUrl,
         BeaconUrl           = beaconUrl,
-        TrackerSwarmId = Environment.GetEnvironmentVariable("ADAPTX_TRACKER_SWARM_ID") ?? "adaptx-public-v1",
-        TrackerRefreshIntervalOverrideSeconds = int.TryParse(
-            Environment.GetEnvironmentVariable("ADAPTX_TRACKER_REFRESH_OVERRIDE_SECONDS"),
-            out int trackerRefreshOverride) ? trackerRefreshOverride : 0,
+        MqttSwarmId = Environment.GetEnvironmentVariable("ADAPTX_MQTT_SWARM_ID") ?? "adaptx-mqtt-local-csharp-test-v1",
+        MqttAdvertiseLocalEndpoint = string.Equals(Environment.GetEnvironmentVariable("ADAPTX_MQTT_ADVERTISE_LOCAL"), "1", StringComparison.Ordinal),
         HttpBootstrapUrl    = isHttp && relayUrl != null ? $"{relayUrl.TrimEnd('/')}/seeds.json" : null,
     };
 
@@ -432,6 +454,7 @@ static void PrintHelp()
         ("stop",                    "Stop active node"),
         ("join <vnet_hex>",         "Join a VNET"),
         ("send <holo_hex> <text>",  "Send encrypted direct message"),
+        ("sendnode <node_id> <text>", "Send by stable NodeID (plaintext if crypto disabled)"),
         ("broadcast <vnet> <text>", "Broadcast to VNET"),
         ("seed <ip:port>",          "Add WAN seed node"),
         ("beacon [url]",            "Set beacon URL (register + heartbeat)"),

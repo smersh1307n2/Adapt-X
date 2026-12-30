@@ -92,8 +92,11 @@ bool adaptx_mqtt_start(uint64_t node_id, const char *swarm_id,
                        const char *primary_uri, const char *fallback_uri,
                        QueueHandle_t peer_queue, QueueHandle_t punch_queue);
 
-/* Publishes/updates our slot once STUN reports an IPv4 endpoint. */
+/* Sets the STUN candidate endpoint; slot publication waits for external verification. */
 void adaptx_mqtt_update_endpoint(const uint8_t *ep4, uint8_t ep4_len);
+
+/* Call only after a valid external UDP PING reaches the candidate endpoint. */
+void adaptx_mqtt_mark_endpoint_verified(void);
 
 /* Periodic maintenance: retained sync delay, slot publish/refresh, broker failover. */
 void adaptx_mqtt_step(uint32_t now_ms);

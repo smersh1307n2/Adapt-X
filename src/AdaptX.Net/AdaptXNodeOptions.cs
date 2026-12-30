@@ -58,25 +58,18 @@ public sealed class AdaptXNodeOptions
     public TimeSpan BeaconRegisterTimeout { get; init; } = TimeSpan.FromSeconds(5);
     public TimeSpan BeaconHeartbeatInterval { get; init; } = TimeSpan.FromSeconds(60);
 
-    // Legacy HTTP/DNS seed lookup is opt-in. Tracker bootstrap is the default
+    // Legacy HTTP/DNS seed lookup is opt-in. MQTT bootstrap is the default
     // public rendezvous and must not be mixed with an unrelated seed directory.
     public string? SeedDomain { get; init; } = null;
     public int SeedPort { get; init; } = 9000;
 
-    // Public BitTorrent HTTP(S) tracker is used only to exchange STUN-derived
-    // UDP endpoints. AdaptX data traffic never passes through the tracker.
-    public bool TrackerBootstrapEnabled { get; init; } = true;
-    public string TrackerAnnounceUrl { get; init; } = "https://tracker.aburaya.live:443/announce";
-    public string TrackerSwarmId { get; init; } = "adaptx-public-v1";
-    public TimeSpan TrackerStunWaitTimeout { get; init; } = TimeSpan.FromSeconds(15);
-    // Opt-in diagnostic override; 0 follows the tracker-provided interval.
-    // Values below 60 are ignored to avoid excessive public tracker requests.
-    public int TrackerRefreshIntervalOverrideSeconds { get; init; } = 0;
+    public string MqttSwarmId { get; init; } = "adaptx-mqtt-local-csharp-test-v1";
+    public bool MqttAdvertiseLocalEndpoint { get; init; } = false;
 
-    // MQTT bootstrap (primary zero-server rendezvous with 30 retained slots,
+    // MQTT bootstrap (broker-backed rendezvous with 30 retained slots,
     // LWT auto-cleanup on abrupt disconnect, and simultaneous NAT punch signaling).
-    // Works alongside BitTorrent tracker fallback.
+    // Sole WAN rendezvous for the MQTT-only desktop test profile.
     public bool MqttBootstrapEnabled { get; init; } = true;
-    public List<string> MqttBrokers { get; } = ["broker.hivemq.com:8883", "broker.emqx.io:8883"];
+    public List<string> MqttBrokers { get; } = ["broker.emqx.io:8883", "broker.hivemq.com:8883"];
     public bool MqttUseTls { get; init; } = true;
 }

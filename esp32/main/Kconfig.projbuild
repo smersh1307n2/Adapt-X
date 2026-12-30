@@ -52,53 +52,42 @@ config ADAPTX_LAN_BEACON_INTERVAL_MS
 
 config ADAPTX_STUN_SERVER_IP
     string "STUN server IPv4 address"
-    default "162.159.207.1"
+    default "162.159.207.0"
     help
-        Cloudflare STUN IPv4 endpoint. The resulting mapped UDP endpoint is
-        announced to the BitTorrent tracker without changing its port.
+        STUN endpoint used to discover the externally mapped UDP address.
+        The mapping is kept alive on the same socket used by AdaptX peers.
 
 config ADAPTX_STUN_SERVER_PORT
     int "STUN server UDP port"
     range 1 65535
     default 3478
 
-config ADAPTX_TRACKER_ENABLE
-    bool "Enable BitTorrent tracker bootstrap"
-    default y
+config ADAPTX_CRYPTO_PSK
+    string "E2E network key (64 hex characters; empty disables encryption)"
+    default ""
     help
-        Announce the STUN-derived public UDP endpoint to an HTTPS BitTorrent
-        tracker and add discovered peer endpoints as normal AdaptX seeds.
-
-config ADAPTX_TRACKER_URL
-    string "BitTorrent HTTPS announce URL"
-    default "https://tracker.aburaya.live:443/announce"
-
-config ADAPTX_TRACKER_SWARM_ID
-    string "AdaptX tracker network ID"
-    default "adaptx-public-v1"
-    help
-        Must be identical on all nodes that should discover one another.
+        Shared 256-bit pre-shared key. Every node in the same encrypted
+        network must use the same key. Leave empty to disable encryption.
 
 config ADAPTX_MQTT_ENABLE
     bool "Enable MQTT bootstrap (primary rendezvous)"
     default y
     help
-        Zero-server MQTT 3.1.1 bootstrap using 30 retained slots with LWT
-        auto-cleanup and simultaneous UDP NAT punch signaling. Works alongside
-        the BitTorrent tracker fallback.
+        Sole WAN bootstrap using MQTT 3.1.1, 30 retained endpoint slots,
+        LWT cleanup and UDP NAT-punch signaling. Peer traffic remains direct UDP.
 
 config ADAPTX_MQTT_URI
     string "Primary MQTT broker URI"
-    default "mqtts://broker.hivemq.com:8883"
+    default "mqtts://broker.emqx.io:8883"
 
 config ADAPTX_MQTT_FALLBACK_URI
     string "Fallback MQTT broker URI"
-    default "mqtts://broker.emqx.io:8883"
+    default "mqtts://broker.hivemq.com:8883"
 
 config ADAPTX_MQTT_SWARM_ID
     string "AdaptX MQTT network ID"
     default "adaptx-public-v1"
     help
-        Must match TrackerSwarmId on all nodes that should discover one another.
+        Must be identical on every node in the same distributed network.
 
 endmenu

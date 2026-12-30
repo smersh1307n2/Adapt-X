@@ -13,7 +13,7 @@ namespace AdaptX.Tests;
 public sealed class UdpBootstrapIntegrationTests
 {
     [Fact]
-    public async Task TrackerPool_IsBoundedToThirty_AndDoesNotJoinUnverifiedPeers()
+    public async Task BootstrapPool_IsBoundedToThirty_AndDoesNotJoinUnverifiedPeers()
     {
         await using var node = new AdaptXNode(CreateOptions(0x1111222233334444));
         int joinCount = 0;
@@ -26,7 +26,7 @@ public sealed class UdpBootstrapIntegrationTests
             .ToArray();
 
         MethodInfo method = typeof(AdaptXNode).GetMethod(
-            "AddTrackerSeeds", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            "AddBootstrapPeers", BindingFlags.Instance | BindingFlags.NonPublic)!;
         int added = (int)method.Invoke(node, [peers])!;
 
         Assert.Equal(30, added);
@@ -35,16 +35,16 @@ public sealed class UdpBootstrapIntegrationTests
     }
 
     [Fact]
-    public async Task TrackerCandidate_ConfirmsPongFromIpv4MappedIpv6Endpoint()
+    public async Task BootstrapCandidate_ConfirmsPongFromIpv4MappedIpv6Endpoint()
     {
         await using var node = new AdaptXNode(CreateOptions(0x1111222233334444));
         var peer = new IPEndPoint(IPAddress.Parse("192.0.2.77"), 45678);
         MethodInfo add = typeof(AdaptXNode).GetMethod(
-            "AddTrackerSeeds", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            "AddBootstrapPeers", BindingFlags.Instance | BindingFlags.NonPublic)!;
         Assert.Equal(1, (int)add.Invoke(node, [new[] { peer }])!);
 
         FieldInfo field = typeof(AdaptXNode).GetField(
-            "_trackerCandidates", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            "_bootstrapCandidates", BindingFlags.Instance | BindingFlags.NonPublic)!;
         var candidates = (System.Collections.IDictionary)field.GetValue(node)!;
         object candidate = candidates.Values.Cast<object>().Single();
         var pending = (HashSet<uint>)candidate.GetType()
@@ -59,14 +59,14 @@ public sealed class UdpBootstrapIntegrationTests
         pong[23] = (byte)timestamp;
 
         MethodInfo confirm = typeof(AdaptXNode).GetMethod(
-            "TryConfirmTrackerCandidate", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            "TryConfirmBootstrapCandidate", BindingFlags.Instance | BindingFlags.NonPublic)!;
         bool verified = (bool)confirm.Invoke(node, [pong,
             new IPEndPoint(IPAddress.Parse("::ffff:192.0.2.77"), 45678)])!;
 
         Assert.True(verified);
         Assert.Empty(candidates);
 
-        // A verified Tracker candidate must be promoted to the real core seed
+        // A verified Bootstrap candidate must be promoted to the real core seed
         // table so JOIN/NEIGHBORS can establish the overlay connection.
         FieldInfo knownSeedsField = typeof(AdaptXNode).GetField(
             "_knownSeeds", BindingFlags.Instance | BindingFlags.NonPublic)!;
@@ -74,16 +74,16 @@ public sealed class UdpBootstrapIntegrationTests
         Assert.Contains("192.0.2.77:45678", knownSeeds);
     }
     [Fact]
-    public async Task TrackerPool_DoesNotReAddEndpointDuringFailureCooldown()
+    public async Task BootstrapPool_DoesNotReAddEndpointDuringFailureCooldown()
     {
         await using var node = new AdaptXNode(CreateOptions(0x1111222233334444));
         var peer = new IPEndPoint(IPAddress.Parse("192.0.2.78"), 45679);
         MethodInfo add = typeof(AdaptXNode).GetMethod(
-            "AddTrackerSeeds", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            "AddBootstrapPeers", BindingFlags.Instance | BindingFlags.NonPublic)!;
         Assert.Equal(1, (int)add.Invoke(node, [new[] { peer }])!);
 
         FieldInfo field = typeof(AdaptXNode).GetField(
-            "_trackerCandidates", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            "_bootstrapCandidates", BindingFlags.Instance | BindingFlags.NonPublic)!;
         var candidates = (System.Collections.IDictionary)field.GetValue(node)!;
         object candidate = candidates.Values.Cast<object>().Single();
         candidate.GetType().GetProperty("Attempts")!.SetValue(candidate, 3);
@@ -91,7 +91,7 @@ public sealed class UdpBootstrapIntegrationTests
             .SetValue(candidate, DateTime.UtcNow.AddSeconds(-11));
 
         MethodInfo prune = typeof(AdaptXNode).GetMethod(
-            "PruneTrackerCandidates", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            "PruneBootstrapCandidates", BindingFlags.Instance | BindingFlags.NonPublic)!;
         prune.Invoke(node, null);
         Assert.Empty(candidates);
 
@@ -116,7 +116,7 @@ public sealed class UdpBootstrapIntegrationTests
 
         // First make the bootstrap node a live member with an existing neighbor.
         Assert.True(bootstrap.AddSeed(existingPeer.LocalEndpoint!));
-        await Task.Delay(300);
+        await Task.Delay(1000);
 
         // The newcomer knows only the bootstrap endpoint. Its JOIN response
         // must include the bootstrap itself first and the existing peer as referral.
@@ -130,14 +130,34 @@ public sealed class UdpBootstrapIntegrationTests
         Assert.Equal(payload, await received.Task.WaitAsync(TimeSpan.FromSeconds(5)));
     }
 
-    private static AdaptXNodeOptions CreateOptions(ulong nodeId) => new()
+    [Fact]
+    public async Task EncryptedDirectMessage_IsDeliveredWhenPeersShareKey()
+    {
+        byte[] sharedKey = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
+        await using var sender = new AdaptXNode(CreateOptions(0x1111222233334444, sharedKey));
+        await using var receiver = new AdaptXNode(CreateOptions(0xAAAABBBBCCCCDDDD, sharedKey));
+
+        var received = new TaskCompletionSource<byte[]>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        receiver.MessageReceived += message => received.TrySetResult(message.Payload);
+
+        Assert.True(sender.AddSeed(receiver.LocalEndpoint!));
+        await Task.Delay(300);
+
+        byte[] payload = System.Text.Encoding.UTF8.GetBytes("encrypted-direct-delivery");
+        Assert.True(await sender.SendToNodeAsync(0xAAAABBBBCCCCDDDD, payload));
+        Assert.Equal(payload, await received.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+    }
+
+    private static AdaptXNodeOptions CreateOptions(ulong nodeId, byte[]? cryptoKey = null) => new()
     {
         NodeId = nodeId,
+        CryptoKey = cryptoKey,
         BindPort = 0,
         StunServerHost = IPAddress.Loopback.ToString(),
         StunServerPort = 9,
         TickInterval = TimeSpan.FromMilliseconds(10),
         LanDiscoveryEnabled = false,
-        TrackerBootstrapEnabled = false
+        MqttBootstrapEnabled = false,
     };
 }

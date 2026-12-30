@@ -62,7 +62,7 @@ public sealed class DemoNode : IAsyncDisposable
 
     public async Task BootstrapAsync(CancellationToken ct = default)
     {
-        AdaptXLogger.Log(LogCategory.Bootstrap, "Starting bootstrap (DNS SRV + HTTP + seeds)...", _tag);
+        AdaptXLogger.Log(LogCategory.Bootstrap, "Starting MQTT bootstrap (BitTorrent and LAN discovery disabled)...", _tag);
         await _node.BootstrapAsync(ct);
         AdaptXLogger.Log(LogCategory.Bootstrap, "Bootstrap complete", _tag);
     }
@@ -89,6 +89,15 @@ public sealed class DemoNode : IAsyncDisposable
         Interlocked.Increment(ref _messagesSent);
         AdaptXLogger.Log(LogCategory.Message,
             $"→ To 0x{destHolo.Hi:X16}{destHolo.Lo:X16} | {(ok ? "sent" : "failed")} | \"{text}\"", _tag);
+    }
+
+    public async Task SendToNodeAsync(ulong targetNodeId, string text)
+    {
+        byte[] payload = Encoding.UTF8.GetBytes(text);
+        bool ok = await _node.SendToNodeAsync(targetNodeId, payload);
+        Interlocked.Increment(ref _messagesSent);
+        AdaptXLogger.Log(LogCategory.Message,
+            $"→ To NodeID 0x{targetNodeId:X16} | {(ok ? "queued" : "failed")} | \"{text}\"", _tag);
     }
 
     public void AddSeed(IPEndPoint ep)
