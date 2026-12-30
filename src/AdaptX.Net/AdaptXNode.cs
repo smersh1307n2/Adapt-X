@@ -119,10 +119,15 @@ public sealed class AdaptXNode : IAsyncDisposable
     private readonly object _trackerCandidateLock = new();
     private readonly Dictionary<string, TrackerCandidate> _trackerCandidates = new(StringComparer.Ordinal);
     private readonly Dictionary<string, DateTime> _trackerCandidateCooldowns = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, int> _trackerCandidateFailures = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, DateTime> _verifiedPeerLastPong = new(StringComparer.Ordinal);
+    private int _trackerMinIntervalSeconds = 60;
+    private int _trackerRetryCount;
     private const int MaxTrackerCandidates = 30;
     private const int MaxTrackerProbeAttempts = 3;
     private const int MaxTrackerCandidateCooldowns = 60;
     private static readonly TimeSpan TrackerCandidateFailureCooldown = TimeSpan.FromMinutes(2);
+    private static readonly TimeSpan VerifiedPeerTtl = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan TrackerCandidateTtl = TimeSpan.FromSeconds(90);
     private sealed class TrackerCandidate(IPEndPoint endpoint, DateTime seenUtc)
     {
@@ -379,10 +384,14 @@ public sealed class AdaptXNode : IAsyncDisposable
             _lastTrackerAttemptEndpoint = stunEndpoint;
             if (result.Succeeded)
                 _lastTrackerEndpoint = stunEndpoint;
-            int refreshSeconds = ResolveTrackerRefreshSeconds(result.Succeeded ? result.RefreshIntervalSeconds : 60);
+            if (result.Succeeded)
+                _trackerMinIntervalSeconds = result.MinIntervalSeconds;
+            int refreshSeconds = ResolveTrackerRefreshSeconds(
+                result.Succeeded ? result.RefreshIntervalSeconds : 60,
+                result.Succeeded ? result.MinIntervalSeconds : 60);
             Console.WriteLine(
                 $"[Tracker] STUN {stunEndpoint} announced; peers={result.Peers.Count}, newCandidates={added}, " +
-                $"refresh={refreshSeconds}s (tracker={result.RefreshIntervalSeconds}s), trackerOk={result.Succeeded}");
+                $"refresh={refreshSeconds}s (tracker={result.RefreshIntervalSeconds}s, min={result.MinIntervalSeconds}s), trackerOk={result.Succeeded}");
             _trackerRefreshTask = Task.Run(
                 () => TrackerRefreshLoopAsync(refreshSeconds, _cts.Token));
         }
@@ -422,6 +431,10 @@ public sealed class AdaptXNode : IAsyncDisposable
 
             foreach (string expired in _trackerCandidateCooldowns.Where(pair => pair.Value <= now).Select(pair => pair.Key).ToArray())
                 _trackerCandidateCooldowns.Remove(expired);
+
+            foreach (string expired in _verifiedPeerLastPong.Where(pair => now - pair.Value > VerifiedPeerTtl).Select(pair => pair.Key).ToArray())
+                _verifiedPeerLastPong.Remove(expired);
+
             foreach (IPEndPoint peer in peers)
             {
                 if (peer.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork ||
@@ -430,6 +443,9 @@ public sealed class AdaptXNode : IAsyncDisposable
                     continue;
 
                 string key = $"{peer.Address}:{peer.Port}";
+                if (_verifiedPeerLastPong.TryGetValue(key, out DateTime lastPong) &&
+                    now - lastPong <= VerifiedPeerTtl)
+                    continue;
                 if (_trackerCandidateCooldowns.TryGetValue(key, out DateTime retryAfter) && now < retryAfter)
                     continue;
                 if (_trackerCandidates.TryGetValue(key, out TrackerCandidate? existing))
@@ -538,6 +554,8 @@ public sealed class AdaptXNode : IAsyncDisposable
 
             _trackerCandidates.Remove(key);
             _trackerCandidateCooldowns.Remove(key);
+            _trackerCandidateFailures.Remove(key);
+            _verifiedPeerLastPong[key] = DateTime.UtcNow;
         }
 
         Console.WriteLine($"[Tracker] Peer verified by matching PONG: {endpoint}");
@@ -561,7 +579,19 @@ public sealed class AdaptXNode : IAsyncDisposable
             {
                 if (_trackerCandidates.TryGetValue(expired, out TrackerCandidate? candidate) &&
                     candidate.Attempts >= MaxTrackerProbeAttempts)
-                    _trackerCandidateCooldowns[expired] = now + TrackerCandidateFailureCooldown;
+                {
+                    int failures = _trackerCandidateFailures.TryGetValue(expired, out int prev)
+                        ? Math.Min(prev + 1, 3)
+                        : 1;
+                    _trackerCandidateFailures[expired] = failures;
+                    TimeSpan backoff = failures switch
+                    {
+                        1 => TrackerCandidateFailureCooldown,
+                        2 => TimeSpan.FromMinutes(10),
+                        _ => TimeSpan.FromMinutes(30)
+                    };
+                    _trackerCandidateCooldowns[expired] = now + backoff;
+                }
                 _trackerCandidates.Remove(expired);
             }
 
@@ -569,11 +599,55 @@ public sealed class AdaptXNode : IAsyncDisposable
                 .Where(pair => pair.Value <= now).Select(pair => pair.Key).ToArray())
                 _trackerCandidateCooldowns.Remove(expired);
 
+            foreach (string expired in _verifiedPeerLastPong
+                .Where(pair => now - pair.Value > VerifiedPeerTtl).Select(pair => pair.Key).ToArray())
+                _verifiedPeerLastPong.Remove(expired);
+
             while (_trackerCandidateCooldowns.Count > MaxTrackerCandidateCooldowns)
             {
                 string oldest = _trackerCandidateCooldowns.OrderBy(pair => pair.Value).First().Key;
                 _trackerCandidateCooldowns.Remove(oldest);
+                _trackerCandidateFailures.Remove(oldest);
             }
+
+            while (_trackerCandidateFailures.Count > MaxTrackerCandidateCooldowns * 2)
+            {
+                string oldest = _trackerCandidateFailures.Keys.First();
+                _trackerCandidateFailures.Remove(oldest);
+            }
+        }
+    }
+
+    private void RecordVerifiedPong(byte[] packet, IPEndPoint endpoint)
+    {
+        if (packet.Length < 49 || packet[0] != 0x02)
+            return;
+
+        IPAddress address = endpoint.Address.IsIPv4MappedToIPv6
+            ? endpoint.Address.MapToIPv4()
+            : endpoint.Address;
+        string key = $"{address}:{endpoint.Port}";
+        lock (_trackerCandidateLock)
+        {
+            _verifiedPeerLastPong[key] = DateTime.UtcNow;
+            _trackerCandidateCooldowns.Remove(key);
+            _trackerCandidateFailures.Remove(key);
+        }
+    }
+
+    private bool HasVerifiedNeighbor(AdaptX.Core.AdaptXStats stats)
+    {
+        if (stats.NeighborCount <= 0)
+            return false;
+
+        DateTime now = DateTime.UtcNow;
+        lock (_trackerCandidateLock)
+        {
+            foreach (string expired in _verifiedPeerLastPong
+                .Where(pair => now - pair.Value > VerifiedPeerTtl)
+                .Select(pair => pair.Key).ToArray())
+                _verifiedPeerLastPong.Remove(expired);
+            return _verifiedPeerLastPong.Count > 0;
         }
     }
 
@@ -598,7 +672,11 @@ public sealed class AdaptXNode : IAsyncDisposable
                 _lastTrackerAttemptEndpoint = endpoint;
                 if (result.Succeeded)
                     _lastTrackerEndpoint = endpoint;
-                int refreshSeconds = ResolveTrackerRefreshSeconds(result.Succeeded ? result.RefreshIntervalSeconds : 60);
+                if (result.Succeeded)
+                    _trackerMinIntervalSeconds = result.MinIntervalSeconds;
+                int refreshSeconds = ResolveTrackerRefreshSeconds(
+                    result.Succeeded ? result.RefreshIntervalSeconds : 60,
+                    result.Succeeded ? result.MinIntervalSeconds : 60);
                 Console.WriteLine(
                     $"[Tracker] STUN {endpoint} announced; peers={result.Peers.Count}, " +
                     $"newCandidates={added}, trackerOk={result.Succeeded}");
@@ -618,24 +696,32 @@ public sealed class AdaptXNode : IAsyncDisposable
         }
     }
 
-    private int ResolveTrackerRefreshSeconds(int trackerSeconds)
+    private int ResolveTrackerRefreshSeconds(int trackerSeconds, int minIntervalSeconds = 60)
     {
         int requested = _options.TrackerRefreshIntervalOverrideSeconds;
-        // Tracker's registration interval can be ~30 minutes. Peer discovery
-        // must refresh sooner because another node may start or its NAT port may
-        // change while this node is already running.
-        return requested >= 60
-            ? Math.Clamp(requested, 60, 86400)
-            : 60;
+        if (requested >= 60)
+            return Math.Clamp(requested, 60, 86400);
+
+        int serverFloor = Math.Clamp(
+            minIntervalSeconds > 0 ? minIntervalSeconds : _trackerMinIntervalSeconds,
+            60, 1800);
+        int retryDelay = _trackerRetryCount switch
+        {
+            0 => 60,
+            1 => 120,
+            2 => 300,
+            _ => serverFloor
+        };
+        return Math.Clamp(Math.Min(retryDelay, serverFloor), 60, Math.Max(60, trackerSeconds));
     }
 
     private async Task TrackerRefreshLoopAsync(int refreshSeconds, CancellationToken ct)
     {
         // Tracker is a rendezvous/bootstrap point, not a live-node registry.
-        // Keep local candidate probes running, but return to Tracker only when
-        // the node has no established neighbors.
+        // Keep local candidate probes running, and pause Tracker requests only
+        // once at least one neighbor has confirmed bidirectional PONG reachability.
         DateTime nextBootstrap = DateTime.UtcNow.AddSeconds(
-            Math.Clamp(ResolveTrackerRefreshSeconds(refreshSeconds), 30, 300));
+            Math.Clamp(ResolveTrackerRefreshSeconds(refreshSeconds, _trackerMinIntervalSeconds), 30, 1800));
 
         while (!ct.IsCancellationRequested)
         {
@@ -650,12 +736,13 @@ public sealed class AdaptXNode : IAsyncDisposable
                     continue;
 
                 AdaptX.Core.AdaptXStats stats = GetStats();
-                if (stats.NeighborCount > 0)
+                if (HasVerifiedNeighbor(stats))
                 {
-                    // Existing peers exchange referrals and maintain the overlay.
+                    // Existing verified peers exchange referrals and maintain the overlay.
                     // Do not keep re-registering a healthy node in the Tracker.
+                    _trackerRetryCount = 0;
                     nextBootstrap = DateTime.UtcNow.AddSeconds(
-                        Math.Clamp(ResolveTrackerRefreshSeconds(refreshSeconds), 30, 300));
+                        Math.Clamp(ResolveTrackerRefreshSeconds(refreshSeconds, _trackerMinIntervalSeconds), 30, 1800));
                     continue;
                 }
 
@@ -666,6 +753,22 @@ public sealed class AdaptXNode : IAsyncDisposable
                 if (!endpointNeedsAttempt && DateTime.UtcNow < nextBootstrap)
                     continue;
 
+                // tracker.aburaya.live keys records by (info_hash, source_ip, port, peer_id):
+                // a new port does NOT overwrite the old one, so unregister the old endpoint first.
+                if (_lastTrackerEndpoint != null && !_lastTrackerEndpoint.Equals(current))
+                {
+                    IPEndPoint previousEndpoint = _lastTrackerEndpoint;
+                    if (!await StopTrackerEndpointAsync(previousEndpoint).ConfigureAwait(false))
+                    {
+                        Console.WriteLine(
+                            $"[Tracker] WARNING: could not stop previous endpoint {previousEndpoint} before re-announcing {current}");
+                    }
+                    else
+                    {
+                        _lastTrackerEndpoint = null;
+                    }
+                }
+
                 var result = await BitTorrentTrackerBootstrap.AnnounceAsync(
                     _options.TrackerAnnounceUrl, _options.TrackerSwarmId,
                     current, _nodeId, started: endpointChanged, ct).ConfigureAwait(false);
@@ -673,15 +776,21 @@ public sealed class AdaptXNode : IAsyncDisposable
                 int added = AddTrackerSeeds(result.Peers);
                 _lastTrackerAttemptEndpoint = current;
                 if (result.Succeeded)
+                {
                     _lastTrackerEndpoint = current;
+                    _trackerMinIntervalSeconds = result.MinIntervalSeconds;
+                    if (_trackerRetryCount < 10)
+                        _trackerRetryCount++;
+                }
                 refreshSeconds = ResolveTrackerRefreshSeconds(
-                    result.Succeeded ? result.RefreshIntervalSeconds : 60);
+                    result.Succeeded ? result.RefreshIntervalSeconds : 60,
+                    result.Succeeded ? result.MinIntervalSeconds : _trackerMinIntervalSeconds);
                 nextBootstrap = DateTime.UtcNow.AddSeconds(
-                    result.Succeeded ? Math.Clamp(refreshSeconds, 30, 300) : 30);
+                    result.Succeeded ? Math.Clamp(refreshSeconds, 30, 1800) : 30);
 
                 Console.WriteLine(
                     $"[Tracker] Bootstrap retry endpoint={current}, candidates={result.Peers.Count}, " +
-                    $"newCandidates={added}, trackerOk={result.Succeeded}");
+                    $"newCandidates={added}, next={refreshSeconds}s, trackerOk={result.Succeeded}");
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -1598,7 +1707,8 @@ public sealed class AdaptXNode : IAsyncDisposable
                 // Consume private hairpin-probe replies here; never pass them into the AdaptX wire core.
                 if (TryCompleteHairpinProbe(result.Buffer))
                     continue;
-                TryConfirmTrackerCandidate(result.Buffer, result.RemoteEndPoint);
+                if (!TryConfirmTrackerCandidate(result.Buffer, result.RemoteEndPoint))
+                    RecordVerifiedPong(result.Buffer, result.RemoteEndPoint);
                 if (!IsStunPacket(result.Buffer) &&
                     System.Threading.Interlocked.Increment(ref _udpRxDiagnosticCount) <= 64)
                 {

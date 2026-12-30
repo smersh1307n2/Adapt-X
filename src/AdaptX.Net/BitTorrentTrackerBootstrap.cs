@@ -15,7 +15,8 @@ namespace AdaptX.Net;
 internal sealed record TrackerBootstrapResult(
     IReadOnlyList<IPEndPoint> Peers,
     int RefreshIntervalSeconds,
-    int SuccessfulSwarmCount)
+    int SuccessfulSwarmCount,
+    int MinIntervalSeconds = 60)
 {
     public bool Succeeded => SuccessfulSwarmCount == 4;
 }
@@ -29,8 +30,9 @@ internal static class BitTorrentTrackerBootstrap
 {
     private const int SwarmCount = 4;
     private const int DefaultRefreshSeconds = 1800;
-    // Adapt-X keeps up to 30 tracker-discovered bootstrap candidates per announce cycle.
-    private const int MaxPeers = 30;
+    // Request extra candidates so stale entries still waiting for tracker TTL
+    // expiry do not crowd out live bootstrap peers; AdaptXNode caps staging at 30.
+    private const int MaxPeers = 50;
     private const int MaxResponseBytes = 32768;
 
     private static readonly int[][] Permutations = BuildPermutations();
@@ -86,6 +88,7 @@ internal static class BitTorrentTrackerBootstrap
         var peers = new List<IPEndPoint>(MaxPeers);
         var seen = new HashSet<string>(StringComparer.Ordinal);
         int refreshSeconds = 60;
+        int minIntervalSeconds = 60;
         int successfulSwarms = 0;
 
         foreach (int swarmIndex in order)
@@ -99,6 +102,7 @@ internal static class BitTorrentTrackerBootstrap
 
                 successfulSwarms++;
                 refreshSeconds = Math.Max(refreshSeconds, response.IntervalSeconds);
+                minIntervalSeconds = Math.Max(minIntervalSeconds, response.MinIntervalSeconds);
 
                 if (trackerEvent == "stopped")
                     continue;
@@ -127,15 +131,20 @@ internal static class BitTorrentTrackerBootstrap
             await Task.Delay(250, ct).ConfigureAwait(false);
         }
 
+        int effectiveRefresh = successfulSwarms == SwarmCount
+            ? Math.Clamp(refreshSeconds, 60, 86400)
+            : DefaultRefreshSeconds;
+        int effectiveMinInterval = successfulSwarms == SwarmCount
+            ? Math.Clamp(minIntervalSeconds, 60, effectiveRefresh)
+            : 60;
         return new TrackerBootstrapResult(
             peers,
-            successfulSwarms == SwarmCount
-                ? Math.Clamp(refreshSeconds, 60, 86400)
-                : DefaultRefreshSeconds,
-            successfulSwarms);
+            effectiveRefresh,
+            successfulSwarms,
+            effectiveMinInterval);
     }
 
-    private static async Task<(List<IPEndPoint> Peers, int IntervalSeconds)> AnnounceOneAsync(
+    private static async Task<(List<IPEndPoint> Peers, int IntervalSeconds, int MinIntervalSeconds)> AnnounceOneAsync(
         string trackerUrl,
         byte[] infoHash,
         byte[] peerId,
@@ -151,7 +160,7 @@ internal static class BitTorrentTrackerBootstrap
         AppendText(query, "downloaded", "0");
         AppendText(query, "left", "1");
         AppendText(query, "compact", "1");
-        AppendText(query, "numwant", "30");
+        AppendText(query, "numwant", "50");
         AppendText(query, "ip", endpoint.Address.ToString());
         if (trackerEvent != null)
             AppendText(query, "event", trackerEvent);
@@ -179,7 +188,7 @@ internal static class BitTorrentTrackerBootstrap
         return ParseResponse(body);
     }
 
-    private static (List<IPEndPoint> Peers, int IntervalSeconds) ParseResponse(
+    private static (List<IPEndPoint> Peers, int IntervalSeconds, int MinIntervalSeconds) ParseResponse(
         ReadOnlySpan<byte> data)
     {
         if (data.Length < 2 || data[0] != (byte)'d')
@@ -187,6 +196,7 @@ internal static class BitTorrentTrackerBootstrap
 
         int offset = 1;
         int interval = DefaultRefreshSeconds;
+        int minInterval = 0;
         var peers = new List<IPEndPoint>();
 
         while (offset < data.Length && data[offset] != (byte)'e')
@@ -212,6 +222,10 @@ internal static class BitTorrentTrackerBootstrap
             {
                 interval = ReadInteger(data, ref offset);
             }
+            else if (key.SequenceEqual("min interval"u8))
+            {
+                minInterval = ReadInteger(data, ref offset);
+            }
             else if (key.SequenceEqual("failure reason"u8))
             {
                 string reason = Encoding.UTF8.GetString(ReadBytes(data, ref offset));
@@ -223,7 +237,11 @@ internal static class BitTorrentTrackerBootstrap
             }
         }
 
-        return (peers, Math.Clamp(interval, 60, 86400));
+        int clampedInterval = Math.Clamp(interval, 60, 86400);
+        int clampedMinInterval = minInterval > 0
+            ? Math.Clamp(minInterval, 60, clampedInterval)
+            : Math.Clamp(clampedInterval / 2, 60, clampedInterval);
+        return (peers, clampedInterval, clampedMinInterval);
     }
 
     private static ReadOnlySpan<byte> ReadBytes(ReadOnlySpan<byte> data, ref int offset)

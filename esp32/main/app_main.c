@@ -77,6 +77,7 @@ static void nvs_save_rejoin(const adaptx_node_t* node) {
     nvs_close(h);
 }
 #include "adaptx_tracker.h"
+#include "adaptx_candidates.h"
 #include "freertos/queue.h"
 
 /* ═══════════════════════════════════════════
@@ -590,9 +591,12 @@ static void adaptx_task(void* pvParameters) {
     }
 
 #if CONFIG_ADAPTX_TRACKER_ENABLE
-    QueueHandle_t tracker_peer_queue = xQueueCreate(ADAPTX_MAX_SEEDS, 19);
+    static adaptx_candidate_pool_t s_tracker_candidates;
+    adaptx_candidates_init(&s_tracker_candidates);
+    QueueHandle_t tracker_peer_queue = xQueueCreate(ADAPTX_CAND_MAX, 19);
     bool tracker_started = false;
     bool tracker_start_attempted = false;
+    uint32_t last_cand_probe_ms = 0;
     if (tracker_peer_queue == NULL)
         ESP_LOGW(TAG, "Tracker peer queue allocation failed; tracker bootstrap disabled");
 #endif
@@ -658,6 +662,23 @@ static void adaptx_task(void* pvParameters) {
             uint8_t packed_from[ADAPTX_ADDR_SIZE];
             uint8_t packed_from_len = sockaddr_to_packed(&from_addr, packed_from);
             if (packed_from_len > 0) {
+#if CONFIG_ADAPTX_TRACKER_ENABLE
+                if (rx_len >= 49 && rx_buf[0] == ADAPTX_MSG_PONG) {
+                    uint32_t echoed_ts = ((uint32_t)rx_buf[20] << 24) |
+                                         ((uint32_t)rx_buf[21] << 16) |
+                                         ((uint32_t)rx_buf[22] << 8) |
+                                         (uint32_t)rx_buf[23];
+                    if (adaptx_candidates_on_pong(&s_tracker_candidates,
+                                                  packed_from, packed_from_len,
+                                                  echoed_ts, now_ms)) {
+                        int promoted = adaptx_upsert_seed(node, packed_from, packed_from_len);
+                        if (promoted > 0) {
+                            ESP_LOGI(TAG, "Tracker candidate VERIFIED via PONG (len=%u)",
+                                     (unsigned)packed_from_len);
+                        }
+                    }
+                }
+#endif
                 adaptx_on_receive(node, rx_buf, (uint16_t)rx_len,
                                    packed_from, packed_from_len, now_ms);
             }
@@ -708,33 +729,55 @@ static void adaptx_task(void* pvParameters) {
                     continue;
                 }
                 uint8_t *tracker_peer = tracker_item + 1;
-                int seed_result = add_seed_once(node, tracker_peer, peer_len,
-                                                known_seed_addrs, known_seed_lens, &known_seed_count);
-                if (seed_result == 1) {
+                int staged = adaptx_candidates_add(&s_tracker_candidates,
+                                                   tracker_peer, peer_len, now_ms);
+                if (staged == 1) {
                     tracker_added++;
                     if (peer_len == 6)
-                        ESP_LOGI(TAG, "Tracker candidate added: %u.%u.%u.%u:%u seeds=%u",
+                        ESP_LOGI(TAG, "Tracker candidate staged for PING probe: %u.%u.%u.%u:%u staged=%u",
                                  tracker_peer[0], tracker_peer[1], tracker_peer[2], tracker_peer[3],
                                  ((unsigned)tracker_peer[4] << 8) | tracker_peer[5],
-                                 (unsigned)known_seed_count);
+                                 (unsigned)s_tracker_candidates.active_count);
                     else
-                        ESP_LOGI(TAG, "Tracker IPv6 candidate added: port=%u seeds=%u",
+                        ESP_LOGI(TAG, "Tracker IPv6 candidate staged for PING probe: port=%u staged=%u",
                                  ((unsigned)tracker_peer[16] << 8) | tracker_peer[17],
-                                 (unsigned)known_seed_count);
-                } else if (seed_result == 0) {
-                    tracker_duplicates++;
+                                 (unsigned)s_tracker_candidates.active_count);
                 } else {
-                    tracker_rejected++;
-                    ESP_LOGW(TAG, "Tracker candidate rejected: len=%u seed_count=%u",
-                             (unsigned)peer_len, (unsigned)known_seed_count);
+                    tracker_duplicates++;
                 }
             }
             if (tracker_dequeued > 0) {
                 ESP_LOGI(TAG,
-                         "Tracker queue drained: items=%u added=%u duplicates=%u rejected=%u seeds=%u",
+                         "Tracker queue drained: items=%u staged=%u skipped=%u rejected=%u active=%u cooldown=%u",
                          (unsigned)tracker_dequeued, (unsigned)tracker_added,
                          (unsigned)tracker_duplicates, (unsigned)tracker_rejected,
-                         (unsigned)known_seed_count);
+                         (unsigned)s_tracker_candidates.active_count,
+                         (unsigned)s_tracker_candidates.cooldown_count);
+            }
+
+            if (now_ms - last_cand_probe_ms >= 500u) {
+                last_cand_probe_ms = now_ms;
+                adaptx_candidates_prune(&s_tracker_candidates, now_ms);
+                adaptx_candidate_probe_t probes[3];
+                uint8_t probe_count = adaptx_candidates_next_probes(
+                    &s_tracker_candidates, now_ms, probes, 3);
+                for (uint8_t pi = 0; pi < probe_count; pi++) {
+                    uint8_t ping_buf[64];
+                    uint32_t src_id = (uint32_t)(node_id & 0xFFFFFFFFu) ^
+                                      (uint32_t)(node_id >> 32);
+                    int32_t ping_len = adaptx_wire_write_ping(
+                        ping_buf, sizeof(ping_buf), src_id,
+                        probes[pi].timestamp, node_id);
+                    if (ping_len > 0) {
+                        struct sockaddr_storage dest_addr;
+                        socklen_t dest_len = packed_to_sockaddr(
+                            probes[pi].addr, probes[pi].addr_len, sock_is_v6, &dest_addr);
+                        if (dest_len > 0) {
+                            (void)sendto(sock, ping_buf, (size_t)ping_len, 0,
+                                         (struct sockaddr*)&dest_addr, dest_len);
+                        }
+                    }
+                }
             }
         }
 #endif
@@ -869,11 +912,11 @@ static void adaptx_task(void* pvParameters) {
             }
         }
 
-        /* Tracker is only a bootstrap entry point. Stop querying it once a
-         * live neighbor exists; resume bootstrap only after losing all peers. */
+        /* Tracker is only a bootstrap entry point. Pause it only once at least
+         * one neighbor has confirmed bidirectional PONG reachability. */
         adaptx_get_stats(node, &stats);
         if (tracker_started) {
-            adaptx_tracker_set_paused(stats.neighbor_count > 0);
+            adaptx_tracker_set_paused(adaptx_count_verified_neighbors(node) > 0);
         }
 
         /* Non-blocking UDP socket: avoid the ESP-IDF VFS select semaphore path. */

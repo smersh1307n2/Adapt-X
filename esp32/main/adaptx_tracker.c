@@ -36,7 +36,8 @@
 #define TRACKER_RETRY_INITIAL     5
 #define TRACKER_RETRY_MAX        60
 #define TRACKER_RETRY_INTERVAL    60
-#define TRACKER_PEER_POLL_INTERVAL_MS 60000u
+#define TRACKER_PEER_POLL_MIN_MS      60000u
+#define TRACKER_PEER_POLL_MAX_MS     900000u
 
 static const char *TAG = "adaptx_tracker";
 
@@ -267,6 +268,7 @@ static int tracker_parse_response(const tracker_http_response_t *response,
 
     size_t offset = 1;
     int interval = TRACKER_DEFAULT_INTERVAL;
+    int min_interval = 0;
     uint16_t peers4 = 0, peers6 = 0;
     uint16_t queued = 0, queue_full = 0, no_queue = 0;
     uint16_t invalid_port = 0, non_public = 0, self_peer = 0;
@@ -313,6 +315,9 @@ static int tracker_parse_response(const tracker_http_response_t *response,
         } else if (key_len == 8 && memcmp(key, "interval", 8) == 0) {
             if (!benc_read_integer(data, len, &offset, &interval))
                 return -1;
+        } else if (key_len == 12 && memcmp(key, "min interval", 12) == 0) {
+            if (!benc_read_integer(data, len, &offset, &min_interval))
+                return -1;
         } else if (key_len == 14 && memcmp(key, "failure reason", 14) == 0) {
             const uint8_t *reason;
             size_t reason_len;
@@ -328,6 +333,8 @@ static int tracker_parse_response(const tracker_http_response_t *response,
     }
     if (interval < 60) interval = 60;
     if (interval > 86400) interval = 86400;
+    if (min_interval >= 60 && min_interval < interval)
+        interval = min_interval;
     if (collect_peers) {
         UBaseType_t waiting = s_peer_queue ? uxQueueMessagesWaiting(s_peer_queue) : 0;
         UBaseType_t spaces = s_peer_queue ? uxQueueSpacesAvailable(s_peer_queue) : 0;
@@ -364,7 +371,7 @@ static int tracker_announce_one(const uint8_t *endpoint, uint8_t endpoint_len,
         !append_text(query, sizeof(query), &used, "downloaded", "0") ||
         !append_text(query, sizeof(query), &used, "left", "1") ||
         !append_text(query, sizeof(query), &used, "compact", "1") ||
-        !append_text(query, sizeof(query), &used, "numwant", "30") ||
+        !append_text(query, sizeof(query), &used, "numwant", "50") ||
         (!ipv6 && !append_text(query, sizeof(query), &used, "ip", ip_text)) ||
         (event && !append_text(query, sizeof(query), &used, "event", event))) {
         ESP_LOGW(TAG, "Tracker query buffer too small");
@@ -500,6 +507,8 @@ static void tracker_task(void *arg)
     uint64_t next_refresh_ms = 0;
     uint64_t next_peer_poll_ms = 0;
     uint32_t retry_delay_s = TRACKER_RETRY_INITIAL;
+    uint8_t poll_swarm_idx = 0;
+    uint8_t poll_backoff_step = 0;
 
     for (;;) {
         uint8_t endpoint4[6], endpoint6[18];
@@ -600,25 +609,39 @@ static void tracker_task(void *arg)
             tracker_log_resources("after announce");
             next_refresh_ms = (uint64_t)(esp_timer_get_time() / 1000) +
                               (uint64_t)refresh * 1000;
-            /* Initial/endpoint-change announce already collected peers. Poll one
-             * shared swarm sooner than the long registration interval so nodes
-             * learn newly started peers and refreshed NAT-mapped ports promptly. */
+            /* Initial/endpoint-change announce already collected peers. Escalate
+             * subsequent peer polls gently toward the tracker interval so we find
+             * new peers promptly without hammering a public tracker every 60s. */
+            poll_backoff_step = 0;
             next_peer_poll_ms = (uint64_t)(esp_timer_get_time() / 1000) +
-                                TRACKER_PEER_POLL_INTERVAL_MS;
+                                TRACKER_PEER_POLL_MIN_MS;
         } else if (!paused && (ready4 || ready6) && now_ms >= next_peer_poll_ms) {
+            uint8_t swarm = (uint8_t)(poll_swarm_idx % TRACKER_SWARM_COUNT);
+            poll_swarm_idx = (uint8_t)((swarm + 1u) % TRACKER_SWARM_COUNT);
             int poll4 = -1, poll6 = -1;
             if (ready4)
-                poll4 = tracker_announce_one(endpoint4, 6, info_hashes[0], peer_id, NULL);
+                poll4 = tracker_announce_one(endpoint4, 6, info_hashes[swarm], peer_id, NULL);
             if (ready6)
-                poll6 = tracker_announce_one(endpoint6, 18, info_hashes[0], peer_id, NULL);
+                poll6 = tracker_announce_one(endpoint6, 18, info_hashes[swarm], peer_id, NULL);
             bool poll_ok = (poll4 > 0) || (poll6 > 0);
+            uint32_t next_delay_ms = 30000u;
+            if (poll_ok) {
+                int best = poll4 > poll6 ? poll4 : poll6;
+                uint32_t server_ms = (uint32_t)best * 1000u;
+                if (server_ms > TRACKER_PEER_POLL_MAX_MS)
+                    server_ms = TRACKER_PEER_POLL_MAX_MS;
+                static const uint32_t kSteps[4] = { 60000u, 120000u, 300000u, TRACKER_PEER_POLL_MAX_MS };
+                next_delay_ms = kSteps[poll_backoff_step < 4 ? poll_backoff_step : 3];
+                if (next_delay_ms > server_ms) next_delay_ms = server_ms;
+                if (poll_backoff_step < 3) poll_backoff_step++;
+            }
             ESP_LOGI(TAG,
-                     "Tracker peer refresh swarm-0: IPv4=%s IPv6=%s next=%us",
+                     "Tracker peer refresh swarm-%u: IPv4=%s IPv6=%s next=%us",
+                     (unsigned)swarm,
                      poll4 > 0 ? "ok" : (ready4 ? "failed" : "off"),
                      poll6 > 0 ? "ok" : (ready6 ? "failed" : "off"),
-                     poll_ok ? (unsigned)(TRACKER_PEER_POLL_INTERVAL_MS / 1000u) : 10u);
-            next_peer_poll_ms = now_ms +
-                (poll_ok ? TRACKER_PEER_POLL_INTERVAL_MS : 10000u);
+                     (unsigned)(next_delay_ms / 1000u));
+            next_peer_poll_ms = now_ms + next_delay_ms;
         } else if (!ready4 && !ready6 && registered4 == 0 && registered6 == 0) {
             had4 = false;
             had6 = false;

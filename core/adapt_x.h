@@ -964,6 +964,17 @@ ADAPTX_EXPORT("adaptx_add_seed")
 int32_t adaptx_add_seed(adaptx_node_t* node,
                       const uint8_t* addr, uint8_t addr_len);
 
+/* Insert a verified bootstrap seed, evicting an unconfirmed/non-neighbor slot
+ * if ADAPTX_MAX_SEEDS is already full. Returns 1 if inserted/replaced, 0 if
+ * already present, -1 on invalid input. */
+ADAPTX_EXPORT("adaptx_upsert_seed")
+int32_t adaptx_upsert_seed(adaptx_node_t* node,
+                         const uint8_t* addr, uint8_t addr_len);
+
+/* Count neighbors with both a direct address and confirmed bidirectional PONG. */
+ADAPTX_EXPORT("adaptx_count_verified_neighbors")
+uint8_t adaptx_count_verified_neighbors(const adaptx_node_t* node);
+
 /* ═══════════════════════════════════════════════════════════
  * LOW-LEVEL API — exported for unit testing via WASM
  * ═══════════════════════════════════════════════════════════ */

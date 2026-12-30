@@ -982,6 +982,64 @@ int32_t adaptx_add_seed(adaptx_node_t* node, const uint8_t* addr, uint8_t addr_l
     node->bootstrap_retries = 0;
     return 1;
 }
+
+static uint8_t seed_matches_verified_neighbor(const adaptx_node_t* node,
+                                              const uint8_t* addr, uint8_t addr_len) {
+    for (uint8_t i = 0; i < node->neighbors.count; i++) {
+        if (node->nb_addr_lens[i] != addr_len) continue;
+        if (!(node->neighbors.entries[i].flags & ADAPTX_FLAG_BIDIRECTIONAL)) continue;
+        if (adaptx_memcmp_local(node->nb_addrs[i], addr, addr_len) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+int32_t adaptx_upsert_seed(adaptx_node_t* node, const uint8_t* addr, uint8_t addr_len) {
+    if (!node || !addr || addr_len < 4 || addr_len > ADAPTX_ADDR_SIZE) return -1;
+    int32_t added = adaptx_add_seed(node, addr, addr_len);
+    if (added != 0) return added;
+
+    for (uint8_t i = 0; i < node->seed_count; i++) {
+        if (node->seed_addr_lens[i] == addr_len &&
+            adaptx_memcmp_local(node->seed_addrs[i], addr, addr_len) == 0) {
+            return 0;
+        }
+    }
+    if (node->seed_count < ADAPTX_MAX_SEEDS) return 0;
+
+    /* Prefer evicting a seed that is not a confirmed bidirectional neighbor. */
+    uint8_t evict_idx = 0xFF;
+    for (uint8_t off = 0; off < node->seed_count; off++) {
+        uint8_t idx = (uint8_t)((node->seed_probe_cursor + off) % node->seed_count);
+        if (!seed_matches_verified_neighbor(node, node->seed_addrs[idx],
+                                            node->seed_addr_lens[idx])) {
+            evict_idx = idx;
+            break;
+        }
+    }
+    if (evict_idx == 0xFF)
+        evict_idx = (uint8_t)(node->seed_probe_cursor % node->seed_count);
+
+    memset(node->seed_addrs[evict_idx], 0, ADAPTX_ADDR_SIZE);
+    memcpy(node->seed_addrs[evict_idx], addr, addr_len);
+    node->seed_addr_lens[evict_idx] = addr_len;
+    node->seed_probe_cursor = (uint8_t)((evict_idx + 1u) % node->seed_count);
+    node->bootstrap_last_ms = 0;
+    node->bootstrap_retries = 0;
+    return 1;
+}
+
+uint8_t adaptx_count_verified_neighbors(const adaptx_node_t* node) {
+    if (!node) return 0;
+    uint8_t verified = 0;
+    for (uint8_t i = 0; i < node->neighbors.count; i++) {
+        if (node->nb_addr_lens[i] > 0 &&
+            (node->neighbors.entries[i].flags & ADAPTX_FLAG_BIDIRECTIONAL)) {
+            verified++;
+        }
+    }
+    return verified;
+}
 #define ADAPTX_SEED_PROBE_BATCH 2u
 
 /* The seed table is a candidate pool, not a set of 30 live connections.
@@ -1252,6 +1310,7 @@ static void handle_pong(adaptx_node_t* node, const uint8_t* data, uint16_t len,
         /* Update existing */
         adaptx_nb_update_rtt(&node->neighbors, (uint8_t)idx, rtt);
         node->neighbors.entries[idx].load = load;
+        node->neighbors.entries[idx].flags |= ADAPTX_FLAG_BIDIRECTIONAL;
         if (sender_node_id_lo != 0)
             node->neighbors.entries[idx].node_id_lo = sender_node_id_lo;
         adaptx_nb_touch(&node->neighbors, (uint8_t)idx, uptime_sec(node, now_ms));
@@ -1262,7 +1321,8 @@ static void handle_pong(adaptx_node_t* node, const uint8_t* data, uint16_t len,
     } else {
         /* Add new */
         /* node_id_lo unknown from PONG — will be set when JOIN arrives */
-        idx = node_nb_add(node, holo_id, sender_node_id_lo, rtt, load, 0, 0, 0);
+        idx = node_nb_add(node, holo_id, sender_node_id_lo, rtt, load, 0,
+                          ADAPTX_FLAG_BIDIRECTIONAL, 0);
         if (idx >= 0) {
             uint8_t al = addr_len < ADAPTX_ADDR_SIZE ? addr_len : ADAPTX_ADDR_SIZE;
             memcpy(node->nb_addrs[idx], from_addr, al);
@@ -1337,18 +1397,19 @@ static void handle_neighbors(adaptx_node_t* node, const uint8_t* data, uint16_t 
 
         int32_t idx = adaptx_nb_find(&node->neighbors, entries[i].holo_id);
         uint8_t needs_address = (idx < 0 || node->nb_addr_lens[idx] == 0);
+        uint8_t ref_flags = (uint8_t)(entries[i].flags & ~ADAPTX_FLAG_BIDIRECTIONAL);
         if (idx < 0) {
             idx = node_nb_add(node, entries[i].holo_id,
                               entries[i].node_id_lo,
                               entries[i].rtt_ema, entries[i].load,
-                              entries[i].curvature, entries[i].flags,
+                              entries[i].curvature, ref_flags,
                               entries[i].subnet_id);
         } else {
             node->neighbors.entries[idx].node_id_lo = entries[i].node_id_lo;
             node->neighbors.entries[idx].rtt_ema = entries[i].rtt_ema;
             node->neighbors.entries[idx].load = entries[i].load;
             node->neighbors.entries[idx].curvature = entries[i].curvature;
-            node->neighbors.entries[idx].flags |= entries[i].flags;
+            node->neighbors.entries[idx].flags |= ref_flags;
             node->neighbors.entries[idx].subnet_id = entries[i].subnet_id;
         }
 
