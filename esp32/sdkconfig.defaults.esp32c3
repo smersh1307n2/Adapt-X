@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# ESP32-C3 uses the size-optimized profile so the firmware fits the 1 MiB
+# single-app partition while retaining assertions and diagnostic logging.
+CONFIG_COMPILER_OPTIMIZATION_SIZE=y
+CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_ENABLE=y

@@ -87,7 +87,8 @@
   #define ADAPTX_MAX_HOT_PEERS           24
   #define ADAPTX_CHORD_BITS              128
   #define ADAPTX_NODE_MAP_SIZE           64
-  #define ADAPTX_WIRE_BUF_SIZE           4096
+  /* 4 KiB core/MISC region plus a disjoint 2 KiB Noise IK scratch tail. */
+  #define ADAPTX_WIRE_BUF_SIZE           6144
   #define ADAPTX_MISC_OFFSET             1800
   #define ADAPTX_OUTBOX_SIZE             32
   #define ADAPTX_INBOX_SIZE              32
@@ -193,7 +194,7 @@
  *   +136 + NODE_MAP_SIZE*28 : RESOLVE wire buf (64B)
  *
  * ESP32 total used: 900 + 136 + 16*28 + 64 = 900+136+448+64 = 1548 < 2048 ✅
- * PC    total used: 1800 + 136 + 64*28 + 64 = 1800+136+1792+64 = 3792 < 4096 ✅
+  * PC core/MISC used: 1800 + 136 + 64*28 + 64 = 3792 < 4096; Noise IK scratch: 4096..6143
  * ========================================================= */
 #define ADAPTX_MISC_SRFLX_OFF         32
 #define ADAPTX_MISC_SEED_TEMP_OFF     40

@@ -277,6 +277,14 @@ public sealed partial class AdaptXNode : IAsyncDisposable
         _stunReqOffset          = _miscOffset - 80;  // STUN temp buf before MISC
         _outgoingDataLenOffset  = _addrSize + _maxPacket; // data_len offset within outgoing slot
         _nodeMapGetAllOffset    = _miscOffset + 136;  // ADAPTX_MISC_NODE_MAP_OFF=136
+        // NoiseScratch occupies the final 2048 bytes of the WASM wire buffer.
+        // Keep it disjoint from all core MISC scratch regions and verify every
+        // Noise IK offset (through b+1928) remains inside the allocated buffer.
+        int coreScratchEnd = _miscOffset + 136 + (64 * 28) + 64;
+        if (_wireBufSize < 2048 + 1928 || _miscOffset < 0 ||
+            coreScratchEnd > _wireBufSize - 2048)
+            throw new InvalidOperationException(
+                $"WASM wire buffer layout overlaps Noise IK scratch (size={_wireBufSize}, misc={_miscOffset}).");
 
         // Stable local Noise IK static identity. The private key is persisted per
         // NodeID and loaded into the common C core; ESP32 uses its NVS-backed

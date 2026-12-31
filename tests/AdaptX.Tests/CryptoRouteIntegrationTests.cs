@@ -9,6 +9,7 @@ using Xunit;
 
 namespace AdaptX.Tests;
 
+[Collection("AdaptXNodeIntegration")]
 public sealed class CryptoRouteIntegrationTests
 {
     [Fact]
