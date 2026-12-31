@@ -56,7 +56,7 @@ static int32_t esp32_crypto_encrypt(const uint8_t* key,
     }
 
     /* Temporary buffer for ciphertext (encrypt in-place via temp) */
-    uint8_t tmp[256];
+    uint8_t tmp[ADAPTX_MAX_PACKET];
     if (len > sizeof(tmp)) {
         mbedtls_chachapoly_free(&chachapoly_ctx);
         return -1;
@@ -105,7 +105,7 @@ static int32_t esp32_crypto_decrypt(const uint8_t* key,
         return -1;
     }
 
-    uint8_t tmp[256];
+    uint8_t tmp[ADAPTX_MAX_PACKET];
     if (ciphertext_len > sizeof(tmp)) {
         mbedtls_chachapoly_free(&chachapoly_ctx);
         return -1;

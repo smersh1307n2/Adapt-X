@@ -20,154 +20,10 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/semphr.h"
-#include "mbedtls/md.h"
 #include "mqtt_client.h"
 #endif
 
 static const char *const ADAPTX_MQTT_HEX_UPPER = "0123456789ABCDEF";
-
-/* ═══════════════════════════════════════════
- * HMAC-SHA256 (mbedtls on ESP32, self-contained fallback for host tests)
- * ═══════════════════════════════════════════ */
-
-#ifdef ESP_PLATFORM
-static bool hmac_sha256(const uint8_t *key, size_t key_len,
-                        const uint8_t *msg, size_t msg_len,
-                        uint8_t out_digest[32]) {
-    const mbedtls_md_info_t *info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
-    if (info == NULL) return false;
-    return mbedtls_md_hmac(info, key, key_len, msg, msg_len, out_digest) == 0;
-}
-#else
-/* Minimal RFC 6234 SHA-256 + RFC 2104 HMAC-SHA256 for host unit tests. */
-static const uint32_t k_sha256[64] = {
-    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
-    0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
-    0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
-    0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
-    0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
-    0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
-    0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
-    0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
-};
-
-static uint32_t ror32(uint32_t x, unsigned n) {
-    return (x >> n) | (x << (32u - n));
-}
-
-typedef struct {
-    uint32_t state[8];
-    uint64_t bitlen;
-    uint8_t  buf[64];
-    size_t   buf_len;
-} tiny_sha256_ctx_t;
-
-static void tiny_sha256_transform(tiny_sha256_ctx_t *ctx, const uint8_t block[64]) {
-    uint32_t w[64];
-    for (int i = 0; i < 16; i++) {
-        w[i] = ((uint32_t)block[i * 4] << 24) |
-               ((uint32_t)block[i * 4 + 1] << 16) |
-               ((uint32_t)block[i * 4 + 2] << 8) |
-               ((uint32_t)block[i * 4 + 3]);
-    }
-    for (int i = 16; i < 64; i++) {
-        uint32_t s0 = ror32(w[i - 15], 7) ^ ror32(w[i - 15], 18) ^ (w[i - 15] >> 3);
-        uint32_t s1 = ror32(w[i - 2], 17) ^ ror32(w[i - 2], 19) ^ (w[i - 2] >> 10);
-        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-    }
-
-    uint32_t a = ctx->state[0], b = ctx->state[1], c = ctx->state[2], d = ctx->state[3];
-    uint32_t e = ctx->state[4], f = ctx->state[5], g = ctx->state[6], h = ctx->state[7];
-    for (int i = 0; i < 64; i++) {
-        uint32_t S1 = ror32(e, 6) ^ ror32(e, 11) ^ ror32(e, 25);
-        uint32_t ch = (e & f) ^ ((~e) & g);
-        uint32_t t1 = h + S1 + ch + k_sha256[i] + w[i];
-        uint32_t S0 = ror32(a, 2) ^ ror32(a, 13) ^ ror32(a, 22);
-        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
-        uint32_t t2 = S0 + maj;
-        h = g; g = f; f = e; e = d + t1;
-        d = c; c = b; b = a; a = t1 + t2;
-    }
-    ctx->state[0] += a; ctx->state[1] += b; ctx->state[2] += c; ctx->state[3] += d;
-    ctx->state[4] += e; ctx->state[5] += f; ctx->state[6] += g; ctx->state[7] += h;
-}
-
-static void tiny_sha256_init(tiny_sha256_ctx_t *ctx) {
-    ctx->state[0] = 0x6a09e667u; ctx->state[1] = 0xbb67ae85u;
-    ctx->state[2] = 0x3c6ef372u; ctx->state[3] = 0xa54ff53au;
-    ctx->state[4] = 0x510e527fu; ctx->state[5] = 0x9b05688cu;
-    ctx->state[6] = 0x1f83d9abu; ctx->state[7] = 0x5be0cd19u;
-    ctx->bitlen = 0;
-    ctx->buf_len = 0;
-}
-
-static void tiny_sha256_update(tiny_sha256_ctx_t *ctx, const uint8_t *data, size_t len) {
-    for (size_t i = 0; i < len; i++) {
-        ctx->buf[ctx->buf_len++] = data[i];
-        if (ctx->buf_len == 64) {
-            tiny_sha256_transform(ctx, ctx->buf);
-            ctx->bitlen += 512;
-            ctx->buf_len = 0;
-        }
-    }
-}
-
-static void tiny_sha256_final(tiny_sha256_ctx_t *ctx, uint8_t out[32]) {
-    ctx->bitlen += (uint64_t)ctx->buf_len * 8u;
-    ctx->buf[ctx->buf_len++] = 0x80u;
-    if (ctx->buf_len > 56) {
-        while (ctx->buf_len < 64) ctx->buf[ctx->buf_len++] = 0;
-        tiny_sha256_transform(ctx, ctx->buf);
-        ctx->buf_len = 0;
-    }
-    while (ctx->buf_len < 56) ctx->buf[ctx->buf_len++] = 0;
-    for (int i = 0; i < 8; i++) {
-        ctx->buf[56 + i] = (uint8_t)(ctx->bitlen >> (56 - i * 8));
-    }
-    tiny_sha256_transform(ctx, ctx->buf);
-    for (int i = 0; i < 8; i++) {
-        out[i * 4]     = (uint8_t)(ctx->state[i] >> 24);
-        out[i * 4 + 1] = (uint8_t)(ctx->state[i] >> 16);
-        out[i * 4 + 2] = (uint8_t)(ctx->state[i] >> 8);
-        out[i * 4 + 3] = (uint8_t)(ctx->state[i]);
-    }
-}
-
-static bool hmac_sha256(const uint8_t *key, size_t key_len,
-                        const uint8_t *msg, size_t msg_len,
-                        uint8_t out_digest[32]) {
-    uint8_t k_pad[64];
-    memset(k_pad, 0, sizeof(k_pad));
-    if (key_len > 64) {
-        tiny_sha256_ctx_t kc;
-        tiny_sha256_init(&kc);
-        tiny_sha256_update(&kc, key, key_len);
-        tiny_sha256_final(&kc, k_pad);
-    } else if (key_len > 0) {
-        memcpy(k_pad, key, key_len);
-    }
-
-    uint8_t ipad[64], opad[64];
-    for (int i = 0; i < 64; i++) {
-        ipad[i] = k_pad[i] ^ 0x36u;
-        opad[i] = k_pad[i] ^ 0x5cu;
-    }
-
-    uint8_t inner[32];
-    tiny_sha256_ctx_t ic;
-    tiny_sha256_init(&ic);
-    tiny_sha256_update(&ic, ipad, 64);
-    tiny_sha256_update(&ic, msg, msg_len);
-    tiny_sha256_final(&ic, inner);
-
-    tiny_sha256_ctx_t oc;
-    tiny_sha256_init(&oc);
-    tiny_sha256_update(&oc, opad, 64);
-    tiny_sha256_update(&oc, inner, 32);
-    tiny_sha256_final(&oc, out_digest);
-    return true;
-}
-#endif
 
 /* ═══════════════════════════════════════════
  * Pure-C protocol helpers
@@ -285,31 +141,11 @@ int adaptx_mqtt_preferred_slot(const char *node_id_hex) {
     return (int)(h % ADAPTX_MQTT_SLOT_COUNT);
 }
 
-bool adaptx_mqtt_compute_tag16(const char *swarm_id, const char *core,
-                               char out_tag16[ADAPTX_MQTT_TAG_HEX_LEN + 1]) {
-    if (swarm_id == NULL || core == NULL || out_tag16 == NULL) return false;
-    char key[128];
-    int key_len = snprintf(key, sizeof(key), "ADAPTX-MQTT-V1\n%s", swarm_id);
-    if (key_len <= 0 || (size_t)key_len >= sizeof(key)) return false;
-
-    uint8_t digest[32];
-    if (!hmac_sha256((const uint8_t *)key, (size_t)key_len,
-                     (const uint8_t *)core, strlen(core), digest)) {
-        return false;
-    }
-    for (int i = 0; i < 8; i++) {
-        out_tag16[i * 2]     = ADAPTX_MQTT_HEX_UPPER[(digest[i] >> 4) & 0x0Fu];
-        out_tag16[i * 2 + 1] = ADAPTX_MQTT_HEX_UPPER[digest[i] & 0x0Fu];
-    }
-    out_tag16[16] = '\0';
-    return true;
-}
-
-int adaptx_mqtt_format_slot(const char *swarm_id, const char *node_id_hex,
+int adaptx_mqtt_format_slot(const char *node_id_hex,
                             const uint8_t ep4[6], int64_t unix_sec,
                             int32_t version, char *out_buf, size_t out_size) {
-    if (swarm_id == NULL || node_id_hex == NULL || ep4 == NULL ||
-        out_buf == NULL || out_size < 64 || unix_sec < 0 || version < 1) {
+    if (node_id_hex == NULL || ep4 == NULL ||
+        out_buf == NULL || out_size < 48 || unix_sec < 0 || version < 1) {
         return -1;
     }
     char id_upper[ADAPTX_MQTT_NODE_ID_HEX_MAX];
@@ -320,16 +156,9 @@ int adaptx_mqtt_format_slot(const char *swarm_id, const char *node_id_hex,
     uint16_t port = (uint16_t)(((uint16_t)ep4[4] << 8) | ep4[5]);
     if (port < 1) return -1;
 
-    char core[ADAPTX_MQTT_PAYLOAD_MAX];
-    int core_len = snprintf(core, sizeof(core), "AX1|%s|%u.%u.%u.%u:%u|%lld|%ld",
-                            id_upper, ep4[0], ep4[1], ep4[2], ep4[3],
-                            (unsigned)port, (long long)unix_sec, (long)version);
-    if (core_len <= 0 || (size_t)core_len >= sizeof(core)) return -1;
-
-    char tag16[ADAPTX_MQTT_TAG_HEX_LEN + 1];
-    if (!adaptx_mqtt_compute_tag16(swarm_id, core, tag16)) return -1;
-
-    int total = snprintf(out_buf, out_size, "%s|%s", core, tag16);
+    int total = snprintf(out_buf, out_size, "AX2|%s|%u.%u.%u.%u:%u|%lld|%ld",
+                         id_upper, ep4[0], ep4[1], ep4[2], ep4[3],
+                         (unsigned)port, (long long)unix_sec, (long)version);
     if (total <= 0 || (size_t)total >= out_size) return -1;
     return total;
 }
@@ -349,18 +178,18 @@ static size_t split_pipes(char *buf, char *parts[], size_t max_parts) {
     return count;
 }
 
-bool adaptx_mqtt_parse_slot(const char *swarm_id, const char *payload,
+bool adaptx_mqtt_parse_slot(const char *payload,
                             size_t payload_len, adaptx_mqtt_slot_t *out_slot) {
-    if (swarm_id == NULL || payload == NULL || out_slot == NULL) return false;
+    if (payload == NULL || out_slot == NULL) return false;
     if (payload_len == 0 || payload_len >= ADAPTX_MQTT_PAYLOAD_MAX) return false;
 
     char buf[ADAPTX_MQTT_PAYLOAD_MAX];
     memcpy(buf, payload, payload_len);
     buf[payload_len] = '\0';
 
-    char *parts[6];
-    if (split_pipes(buf, parts, 6) != 6) return false;
-    if (strcmp(parts[0], "AX1") != 0) return false;
+    char *parts[5];
+    if (split_pipes(buf, parts, 5) != 5) return false;
+    if (strcmp(parts[0], "AX2") != 0) return false;
 
     size_t id_len = strlen(parts[1]);
     if (!is_valid_hex_id(parts[1], id_len)) return false;
@@ -376,17 +205,6 @@ bool adaptx_mqtt_parse_slot(const char *swarm_id, const char *payload,
 
     int64_t ver = 0;
     if (!parse_u64_strict(parts[4], &ver) || ver < 1 || ver > INT32_MAX) return false;
-
-    if (strlen(parts[5]) != ADAPTX_MQTT_TAG_HEX_LEN) return false;
-
-    char core[ADAPTX_MQTT_PAYLOAD_MAX];
-    int core_len = snprintf(core, sizeof(core), "AX1|%s|%s|%s|%s",
-                            id_upper, parts[2], parts[3], parts[4]);
-    if (core_len <= 0 || (size_t)core_len >= sizeof(core)) return false;
-
-    char expected[ADAPTX_MQTT_TAG_HEX_LEN + 1];
-    if (!adaptx_mqtt_compute_tag16(swarm_id, core, expected)) return false;
-    if (!equals_ignore_case(parts[5], expected)) return false;
 
     memset(out_slot, 0, sizeof(*out_slot));
     out_slot->occupied = true;
@@ -493,7 +311,6 @@ int adaptx_mqtt_pick_slot(const adaptx_mqtt_slot_table_t *table,
 }
 
 bool adaptx_mqtt_table_apply(adaptx_mqtt_slot_table_t *table, int slot_index,
-                             const char *swarm_id,
                              const char *payload, size_t payload_len,
                              adaptx_mqtt_slot_t *out_parsed,
                              bool *out_cleared) {
@@ -507,7 +324,7 @@ bool adaptx_mqtt_table_apply(adaptx_mqtt_slot_table_t *table, int slot_index,
         return true;
     }
     adaptx_mqtt_slot_t parsed;
-    if (!adaptx_mqtt_parse_slot(swarm_id, payload, payload_len, &parsed)) {
+    if (!adaptx_mqtt_parse_slot(payload, payload_len, &parsed)) {
         return false;
     }
     table->slots[slot_index] = parsed;
@@ -662,7 +479,7 @@ static void handle_mqtt_data(esp_mqtt_event_handle_t event) {
 
         if (xSemaphoreTake(s_mqtt.lock, pdMS_TO_TICKS(100)) == pdTRUE) {
             bool ok = adaptx_mqtt_table_apply(&s_mqtt.table, (int)slot_idx,
-                                              s_mqtt.swarm_id, data, (size_t)event->data_len,
+                                              data, (size_t)event->data_len,
                                               &parsed, &cleared);
             if (ok && !cleared && !equals_ignore_case(parsed.node_id_hex, s_mqtt.node_id_hex)) {
                 int64_t now_sec = current_unix_sec_or_zero();
@@ -1094,7 +911,7 @@ void adaptx_mqtt_step(uint32_t now_ms) {
                     s_mqtt.my_version++;
                     if (s_mqtt.my_version <= 0) s_mqtt.my_version = 1;
                 }
-                payload_len = adaptx_mqtt_format_slot(s_mqtt.swarm_id, s_mqtt.node_id_hex,
+                payload_len = adaptx_mqtt_format_slot(s_mqtt.node_id_hex,
                                                       s_mqtt.my_ep4, now_sec, s_mqtt.my_version,
                                                       payload, sizeof(payload));
                 if (payload_len > 0) {

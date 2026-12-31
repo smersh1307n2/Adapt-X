@@ -62,13 +62,6 @@ config ADAPTX_STUN_SERVER_PORT
     range 1 65535
     default 3478
 
-config ADAPTX_CRYPTO_PSK
-    string "E2E network key (64 hex characters; empty disables encryption)"
-    default ""
-    help
-        Shared 256-bit pre-shared key. Every node in the same encrypted
-        network must use the same key. Leave empty to disable encryption.
-
 config ADAPTX_MQTT_ENABLE
     bool "Enable MQTT bootstrap (primary rendezvous)"
     default y

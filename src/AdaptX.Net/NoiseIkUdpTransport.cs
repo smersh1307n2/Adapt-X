@@ -8,6 +8,7 @@
  */
 using System.Buffers.Binary;
 using System.Net;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 
 namespace AdaptX.Net;
@@ -19,12 +20,89 @@ public sealed partial class AdaptXNode
     private readonly ulong _noiseBootNonce;
     private readonly object _noiseSync = new();
     private readonly Dictionary<string, NoisePeerSession> _noisePeers = new(StringComparer.Ordinal);
+    private const int MaxNoiseTrustedPeers = 32;
+    private const int NoiseTrustRecordSize = 40;
+    private readonly Dictionary<ulong, byte[]> _noiseTrustedKeys = new();
+
+    private string NoiseTrustStorePath => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "AdaptX", "identity", $"{_nodeId:X16}.peers");
+
+    private void LoadNoiseTrustStore()
+    {
+        string path = NoiseTrustStorePath;
+        if (!File.Exists(path)) return;
+        byte[] blob = File.ReadAllBytes(path);
+        if (blob.Length != MaxNoiseTrustedPeers * NoiseTrustRecordSize)
+            throw new InvalidDataException("AdaptX Noise peer trust store has an invalid size.");
+        for (int i = 0; i < MaxNoiseTrustedPeers; i++)
+        {
+            int offset = i * NoiseTrustRecordSize;
+            ulong nodeId = BinaryPrimitives.ReadUInt64LittleEndian(blob.AsSpan(offset, 8));
+            ReadOnlySpan<byte> key = blob.AsSpan(offset + 8, 32);
+            if (nodeId == 0)
+            {
+                if (key.IndexOfAnyExcept((byte)0) >= 0)
+                    throw new InvalidDataException("AdaptX Noise peer trust store contains an invalid empty record.");
+                continue;
+            }
+            if (!_noiseTrustedKeys.TryAdd(nodeId, key.ToArray()))
+                throw new InvalidDataException("AdaptX Noise peer trust store contains duplicate NodeIDs.");
+        }
+    }
+
+    private bool TrustNoiseIdentity(ulong remoteNodeId, byte[] remotePublic)
+    {
+        if (_noiseTrustedKeys.TryGetValue(remoteNodeId, out var pinned))
+            return CryptographicOperations.FixedTimeEquals(pinned, remotePublic);
+        if (_noiseTrustedKeys.Count >= MaxNoiseTrustedPeers) return false;
+
+        _noiseTrustedKeys.Add(remoteNodeId, remotePublic.ToArray());
+        byte[] blob = new byte[MaxNoiseTrustedPeers * NoiseTrustRecordSize];
+        int slot = 0;
+        foreach (var pair in _noiseTrustedKeys.OrderBy(x => x.Key))
+        {
+            int offset = slot++ * NoiseTrustRecordSize;
+            BinaryPrimitives.WriteUInt64LittleEndian(blob.AsSpan(offset, 8), pair.Key);
+            pair.Value.CopyTo(blob, offset + 8);
+        }
+
+        string path = NoiseTrustStorePath;
+        string directory = Path.GetDirectoryName(path)!;
+        string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            Directory.CreateDirectory(directory);
+            File.WriteAllBytes(temporary, blob);
+            File.Move(temporary, path, overwrite: true);
+            Console.WriteLine($"[NOISE TOFU] pinned peer={remoteNodeId:X16}");
+            return true;
+        }
+        catch
+        {
+            _noiseTrustedKeys.Remove(remoteNodeId);
+            return false; // Fail closed: do not establish a session without durable pinning.
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(blob);
+            try { if (File.Exists(temporary)) File.Delete(temporary); } catch { }
+        }
+    }
 
     private sealed class NoisePeerSession
     {
+        public IPEndPoint Endpoint = new(IPAddress.Any, 0);
+        public DateTime LastSeenUtc = DateTime.UtcNow;
         public ulong RemoteNodeId;
         public ulong RemoteBootNonce;
         public DateTime LastHelloSentUtc;
+        public DateTime LastMessage1SentUtc;
+        public int HandshakeRetries;
+        public byte[]? PendingMessage1;
+        public byte[]? LastResponderMessage1;
+        public byte[]? LastResponderMessage2;
+        public readonly Queue<(byte[] Data, long EnqueuedAt)> PendingPackets = new();
         public byte[] RemoteStaticPublic = Array.Empty<byte>();
         public bool HelloSent;
         public bool InitiatorPending;
@@ -49,14 +127,40 @@ public sealed partial class AdaptXNode
         packet[1] == (byte)magic[1] && packet[2] == (byte)magic[2] &&
         packet[3] == (byte)magic[3];
 
-    private NoisePeerSession GetNoisePeerLocked(IPEndPoint ep)
+    private const int MaxNoisePeers = 8;
+
+    private NoisePeerSession? GetNoisePeerLocked(IPEndPoint ep)
     {
         string key = NoiseEndpointKey(ep);
-        if (!_noisePeers.TryGetValue(key, out var peer))
+        if (_noisePeers.TryGetValue(key, out var peer))
         {
-            peer = new NoisePeerSession();
-            _noisePeers.Add(key, peer);
+            peer.LastSeenUtc = DateTime.UtcNow;
+            return peer;
         }
+
+        if (_noisePeers.Count >= MaxNoisePeers)
+        {
+            var idle = _noisePeers
+                .Where(x => !x.Value.InitiatorPending &&
+                            x.Value.TxKey is not { Length: 32 } &&
+                            x.Value.RxKey is not { Length: 32 } &&
+                            x.Value.PendingPackets.Count == 0)
+                .OrderBy(x => x.Value.LastSeenUtc)
+                .FirstOrDefault();
+            if (idle.Value == null) return null; // Never evict an active/in-flight peer.
+            ResetNoisePeerSession(idle.Value);
+            idle.Value.RemoteNodeId = 0;
+            idle.Value.RemoteBootNonce = 0;
+            idle.Value.RemoteStaticPublic = Array.Empty<byte>();
+            _noisePeers.Remove(idle.Key);
+        }
+
+        peer = new NoisePeerSession
+        {
+            Endpoint = new IPEndPoint(ep.Address, ep.Port),
+            LastSeenUtc = DateTime.UtcNow
+        };
+        _noisePeers.Add(key, peer);
         return peer;
     }
 
@@ -91,6 +195,14 @@ public sealed partial class AdaptXNode
         peer.TxKey = null;
         peer.RxKey = null;
         peer.InitiatorPending = false;
+        if (peer.PendingMessage1 != null) CryptographicOperations.ZeroMemory(peer.PendingMessage1);
+        peer.PendingMessage1 = null;
+        if (peer.LastResponderMessage1 != null) CryptographicOperations.ZeroMemory(peer.LastResponderMessage1);
+        if (peer.LastResponderMessage2 != null) CryptographicOperations.ZeroMemory(peer.LastResponderMessage2);
+        peer.LastResponderMessage1 = null;
+        peer.LastResponderMessage2 = null;
+        peer.HandshakeRetries = 0;
+        peer.LastMessage1SentUtc = DateTime.MinValue;
         peer.TxSequence = 1;
         peer.RxHighest = 0;
         peer.RxBitmap = 0;
@@ -103,7 +215,10 @@ public sealed partial class AdaptXNode
     {
         if (_udp == null || IsStunEndpoint(ep)) return;
         lock (_noiseSync)
-            SendNoiseHelloLocked(ep, GetNoisePeerLocked(ep));
+        {
+            var peer = GetNoisePeerLocked(ep);
+            if (peer != null) SendNoiseHelloLocked(ep, peer);
+        }
     }
 
     private bool IsStunEndpoint(IPEndPoint ep) =>
@@ -122,7 +237,13 @@ public sealed partial class AdaptXNode
             byte[] remotePublic = packet.AsSpan(20, 32).ToArray();
             lock (_noiseSync)
             {
+                if (!TrustNoiseIdentity(remoteId, remotePublic))
+                {
+                    Console.WriteLine($"[NOISE TOFU] rejected untrusted key change/full trust store peer={remoteId:X16}");
+                    return true;
+                }
                 var peer = GetNoisePeerLocked(ep);
+                if (peer == null) return true;
                 bool remoteRestarted = peer.RemoteBootNonce != 0 &&
                     peer.RemoteBootNonce != remoteBootNonce;
                 bool identityChanged = peer.RemoteNodeId != 0 &&
@@ -147,9 +268,19 @@ public sealed partial class AdaptXNode
             ulong remoteId = BinaryPrimitives.ReadUInt64LittleEndian(packet.AsSpan(4, 8));
             lock (_noiseSync)
             {
-                var peer = GetNoisePeerLocked(ep);
-                if (peer.RemoteNodeId != remoteId || peer.RemoteStaticPublic.Length != 32) return true;
-                if (RespondNoiseLocked(ep, peer, packet.AsSpan(12).ToArray()))
+                if (!_noisePeers.TryGetValue(NoiseEndpointKey(ep), out var peer) ||
+                    peer.RemoteNodeId != remoteId || peer.RemoteStaticPublic.Length != 32) return true;
+                peer.LastSeenUtc = DateTime.UtcNow;
+                byte[] message1 = packet.AsSpan(12).ToArray();
+                if (peer.TxKey is { Length: 32 } && peer.RxKey is { Length: 32 })
+                {
+                    if (peer.LastResponderMessage1 != null &&
+                        peer.LastResponderMessage2 != null &&
+                        CryptographicOperations.FixedTimeEquals(peer.LastResponderMessage1, message1))
+                        _udp?.Send(peer.LastResponderMessage2, peer.LastResponderMessage2.Length, ep);
+                    return true; // Duplicate M1 only retransmits the original M2; never replaces keys.
+                }
+                if (RespondNoiseLocked(ep, peer, message1))
                     return true;
             }
             return true;
@@ -161,9 +292,12 @@ public sealed partial class AdaptXNode
             ulong remoteId = BinaryPrimitives.ReadUInt64LittleEndian(packet.AsSpan(4, 8));
             lock (_noiseSync)
             {
-                var peer = GetNoisePeerLocked(ep);
-                if (peer.RemoteNodeId == remoteId && peer.InitiatorPending)
+                if (_noisePeers.TryGetValue(NoiseEndpointKey(ep), out var peer) &&
+                    peer.RemoteNodeId == remoteId && peer.InitiatorPending)
+                {
+                    peer.LastSeenUtc = DateTime.UtcNow;
                     FinishNoiseInitiatorLocked(peer, packet.AsSpan(12).ToArray());
+                }
             }
             return true;
         }
@@ -189,12 +323,9 @@ public sealed partial class AdaptXNode
             CryptographicOperations.ZeroMemory(eph);
             if (len < 96 || len > 512) return;
             peer.HandshakeState = _core.ReadBytes(state, 256);
+            peer.PendingMessage1 = _core.ReadBytes(message1, len);
             peer.InitiatorPending = true;
-            byte[] frame = new byte[12 + len];
-            frame[0] = (byte)'A'; frame[1] = (byte)'X'; frame[2] = (byte)'M'; frame[3] = (byte)'1';
-            BinaryPrimitives.WriteUInt64LittleEndian(frame.AsSpan(4, 8), _nodeId);
-            _core.ReadBytes(message1, len).CopyTo(frame, 12);
-            _udp.Send(frame, frame.Length, ep);
+            SendNoiseMessage1Locked(ep, peer);
         }
     }
 
@@ -225,12 +356,18 @@ public sealed partial class AdaptXNode
             peer.TxKey = _core.ReadBytes(tx, 32);
             peer.RxKey = _core.ReadBytes(rx, 32);
             peer.InitiatorPending = false;
+            if (peer.PendingMessage1 != null) CryptographicOperations.ZeroMemory(peer.PendingMessage1);
+            peer.PendingMessage1 = null;
+            peer.HandshakeRetries = 0;
             Console.WriteLine($"[NOISE IK] established responder peer={peer.RemoteNodeId:X16}");
             byte[] frame = new byte[12 + len];
             frame[0] = (byte)'A'; frame[1] = (byte)'X'; frame[2] = (byte)'M'; frame[3] = (byte)'2';
             BinaryPrimitives.WriteUInt64LittleEndian(frame.AsSpan(4, 8), _nodeId);
             _core.ReadBytes(msg2, len).CopyTo(frame, 12);
+            peer.LastResponderMessage1 = message1.ToArray();
+            peer.LastResponderMessage2 = frame.ToArray();
             _udp.Send(frame, frame.Length, ep);
+            FlushPendingNoisePacketsLocked(ep, peer);
             return true;
         }
     }
@@ -250,8 +387,101 @@ public sealed partial class AdaptXNode
             peer.TxKey = _core.ReadBytes(tx, 32);
             peer.RxKey = _core.ReadBytes(rx, 32);
             peer.InitiatorPending = false;
+            if (peer.PendingMessage1 != null) CryptographicOperations.ZeroMemory(peer.PendingMessage1);
+            peer.PendingMessage1 = null;
+            peer.HandshakeRetries = 0;
             Console.WriteLine($"[NOISE IK] established initiator peer={peer.RemoteNodeId:X16}");
             CryptographicOperations.ZeroMemory(peer.HandshakeState);
+            FlushPendingNoisePacketsLocked(peer.Endpoint, peer);
+        }
+    }
+
+    private void SendNoiseMessage1Locked(IPEndPoint ep, NoisePeerSession peer)
+    {
+        if (_udp == null || peer.PendingMessage1 is not { Length: > 0 } message1) return;
+        byte[] frame = new byte[12 + message1.Length];
+        frame[0] = (byte)'A'; frame[1] = (byte)'X'; frame[2] = (byte)'M'; frame[3] = (byte)'1';
+        BinaryPrimitives.WriteUInt64LittleEndian(frame.AsSpan(4, 8), _nodeId);
+        message1.CopyTo(frame, 12);
+        _udp.Send(frame, frame.Length, ep);
+        peer.LastMessage1SentUtc = DateTime.UtcNow;
+        peer.HandshakeRetries++;
+    }
+
+    private bool QueueNoisePacket(IPEndPoint ep, byte[] data, int dataLen)
+    {
+        if (_udp == null || dataLen <= 0 || dataLen > data.Length) return false;
+        lock (_noiseSync)
+        {
+            var peer = GetNoisePeerLocked(ep);
+            if (peer == null ||
+                (peer.TxKey is { Length: 32 } && peer.RxKey is { Length: 32 })) return false;
+            SendNoiseHelloLocked(ep, peer);
+            long now = Environment.TickCount64;
+            while (peer.PendingPackets.Count > 0 &&
+                   now - peer.PendingPackets.Peek().EnqueuedAt > 5000)
+            {
+                CryptographicOperations.ZeroMemory(peer.PendingPackets.Dequeue().Data);
+            }
+            if (peer.PendingPackets.Count >= 8) return false;
+            peer.PendingPackets.Enqueue((data.AsSpan(0, dataLen).ToArray(), now));
+            return true;
+        }
+    }
+
+    private void FlushPendingNoisePacketsLocked(IPEndPoint ep, NoisePeerSession peer)
+    {
+        if (_udp == null || peer.TxKey is not { Length: 32 } ||
+            peer.RxKey is not { Length: 32 }) return;
+        long now = Environment.TickCount64;
+        while (peer.PendingPackets.Count > 0)
+        {
+            var pending = peer.PendingPackets.Peek();
+            if (now - pending.EnqueuedAt > 5000)
+            {
+                CryptographicOperations.ZeroMemory(peer.PendingPackets.Dequeue().Data);
+                continue;
+            }
+            if (!TryEncryptNoisePacket(pending.Data, pending.Data.Length, ep, out var encrypted))
+                break;
+            try
+            {
+                _udp.Send(encrypted, encrypted.Length, ep);
+                CryptographicOperations.ZeroMemory(peer.PendingPackets.Dequeue().Data);
+            }
+            catch (SocketException)
+            {
+                break; // Keep the plaintext in the bounded queue; retry on next maintenance pass.
+            }
+        }
+    }
+
+    private void MaintainNoiseHandshakes()
+    {
+        if (_udp == null) return;
+        DateTime now = DateTime.UtcNow;
+        lock (_noiseSync)
+        {
+            foreach (var peer in _noisePeers.Values)
+            {
+                if (peer.TxKey is { Length: 32 } && peer.RxKey is { Length: 32 }) continue;
+                if (peer.InitiatorPending && peer.PendingMessage1 is { Length: > 0 })
+                {
+                    if (now - peer.LastMessage1SentUtc < TimeSpan.FromSeconds(1)) continue;
+                    if (peer.HandshakeRetries >= 5)
+                    {
+                        ResetNoisePeerSession(peer);
+                        SendNoiseHelloLocked(peer.Endpoint, peer);
+                    }
+                    else SendNoiseMessage1Locked(peer.Endpoint, peer);
+                }
+                else if (peer.RemoteStaticPublic.Length == 32 &&
+                         (!peer.HelloSent || now - peer.LastHelloSentUtc >= TimeSpan.FromSeconds(2)))
+                {
+                    peer.HelloSent = false;
+                    SendNoiseHelloLocked(peer.Endpoint, peer);
+                }
+            }
         }
     }
 
@@ -264,6 +494,7 @@ public sealed partial class AdaptXNode
             if (!_noisePeers.TryGetValue(NoiseEndpointKey(ep), out var peer) ||
                 peer.TxKey is not { Length: 32 } || peer.RxKey is not { Length: 32 } ||
                 peer.TxSequence == ulong.MaxValue) return false;
+            peer.LastSeenUtc = DateTime.UtcNow;
             ulong sequence = peer.TxSequence++;
             byte[] frame = new byte[20 + packetLen + 16];
             frame[0] = (byte)'A'; frame[1] = (byte)'X'; frame[2] = (byte)'D'; frame[3] = (byte)'1';
@@ -280,6 +511,13 @@ public sealed partial class AdaptXNode
         }
     }
 
+    private bool IsNoiseSessionEstablished(IPEndPoint ep)
+    {
+        lock (_noiseSync)
+            return _noisePeers.TryGetValue(NoiseEndpointKey(ep), out var peer) &&
+                   peer.TxKey is { Length: 32 } && peer.RxKey is { Length: 32 };
+    }
+
     private bool TryDecryptNoisePacket(byte[] frame, IPEndPoint ep, out byte[] plaintext)
     {
         plaintext = Array.Empty<byte>();
@@ -291,6 +529,7 @@ public sealed partial class AdaptXNode
         {
             if (!_noisePeers.TryGetValue(NoiseEndpointKey(ep), out var peer) ||
                 peer.RemoteNodeId != senderId || peer.RxKey is not { Length: 32 }) return false;
+            peer.LastSeenUtc = DateTime.UtcNow;
             if (peer.RxInitialized)
             {
                 if (sequence <= peer.RxHighest)
@@ -327,13 +566,6 @@ public sealed partial class AdaptXNode
             plaintext = plain;
             return true;
         }
-    }
-
-    private bool IsNoiseSessionEstablished(IPEndPoint ep)
-    {
-        lock (_noiseSync)
-            return _noisePeers.TryGetValue(NoiseEndpointKey(ep), out var peer) &&
-                   peer.TxKey is { Length: 32 } && peer.RxKey is { Length: 32 };
     }
 
     private static bool IsNoiseDataFrame(byte[] packet) => HasMagic(packet, "AXD1");

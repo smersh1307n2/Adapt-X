@@ -293,6 +293,18 @@ public sealed partial class AdaptXNode : IAsyncDisposable
             _noiseStaticPrivate = noiseIdentity.ToArray();
             _noiseBootNonce = CreateNoiseBootNonce();
             _noiseStaticPublic = _core.ReadBytes(noisePublicPtr, 32);
+            try
+            {
+                LoadNoiseTrustStore();
+            }
+            catch (Exception ex)
+            {
+                System.Security.Cryptography.CryptographicOperations.ZeroMemory(noiseIdentity);
+                System.Security.Cryptography.CryptographicOperations.ZeroMemory(_noiseStaticPrivate);
+                _core.NodeDestroy(_nodePtr);
+                _core.Dispose();
+                throw new InvalidOperationException("Failed to load the persistent Noise peer trust store; refusing unpinned startup.", ex);
+            }
         }
         System.Security.Cryptography.CryptographicOperations.ZeroMemory(noiseIdentity);
         if (noiseIdentityResult != 0)
@@ -538,6 +550,20 @@ public sealed partial class AdaptXNode : IAsyncDisposable
             {
                 Console.WriteLine($"[Bootstrap] Probe send failed to {item.Candidate.Endpoint}: {ex.Message}");
             }
+        }
+    }
+
+    private bool IsValidBootstrapPing(byte[] packet)
+    {
+        if (packet.Length < 32 || packet.Length > _maxPacket || packet[0] != 0x01 ||
+            _miscOffset < 0 || _miscOffset + 16 > _wireBufSize)
+            return false;
+        lock (_coreLock)
+        {
+            _core.WriteBytes(_wireBuf, packet);
+            int timestampPtr = _wireBuf + _miscOffset;
+            int nodeIdPtr = timestampPtr + 8;
+            return _core.WireReadPing(_wireBuf, packet.Length, timestampPtr, nodeIdPtr) > 0;
         }
     }
 
@@ -1424,6 +1450,7 @@ public sealed partial class AdaptXNode : IAsyncDisposable
             // 4. Fire events and send packets outside lock
             FirePendingEvents(allMessages, newPublic);
             SendPackets(outgoing);
+            MaintainNoiseHandshakes();
             SendLanBeacon();
             if (DateTime.UtcNow - _lastBootstrapMaintenance >= TimeSpan.FromSeconds(2))
             {
@@ -1453,19 +1480,29 @@ public sealed partial class AdaptXNode : IAsyncDisposable
                     continue;
                 if (TryHandleNoiseControlPacket(packet, result.RemoteEndPoint))
                     continue;
-                if (IsNoiseDataFrame(packet))
+                bool isNoiseFrame = IsNoiseDataFrame(packet);
+                bool isStun = IsStunPacket(packet);
+                bool bootstrapPong = false;
+                if (!isNoiseFrame && !isStun)
                 {
-                    if (!TryDecryptNoisePacket(packet, result.RemoteEndPoint, out packet))
+                    // Bootstrap is deliberately crypto-free, but only its narrow
+                    // PING/PONG control messages may cross the pre-Noise boundary.
+                    bootstrapPong = TryConfirmBootstrapCandidate(packet, result.RemoteEndPoint);
+                    bool bootstrapPing = IsValidBootstrapPing(packet);
+                    if (!bootstrapPong && !bootstrapPing)
+                    {
+                        EnsureNoiseHello(result.RemoteEndPoint);
                         continue;
+                    }
+                    if (!IsNoiseSessionEstablished(result.RemoteEndPoint))
+                        EnsureNoiseHello(result.RemoteEndPoint);
                 }
-                else if (!IsStunPacket(packet))
-                {
-                    // A completed peer session never accepts plaintext data packets.
-                    if (IsNoiseSessionEstablished(result.RemoteEndPoint))
-                        continue;
-                    EnsureNoiseHello(result.RemoteEndPoint);
-                }
-                if (!TryConfirmBootstrapCandidate(packet, result.RemoteEndPoint))
+                if (isNoiseFrame &&
+                    !TryDecryptNoisePacket(packet, result.RemoteEndPoint, out packet))
+                    continue;
+                if (!bootstrapPong)
+                    bootstrapPong = TryConfirmBootstrapCandidate(packet, result.RemoteEndPoint);
+                if (!bootstrapPong)
                     RecordVerifiedPong(packet, result.RemoteEndPoint);
                 if (!IsStunPacket(packet) &&
                     System.Threading.Interlocked.Increment(ref _udpRxDiagnosticCount) <= 64)
@@ -1512,6 +1549,10 @@ public sealed partial class AdaptXNode : IAsyncDisposable
                             if (string.IsNullOrEmpty(fromAddr) || string.IsNullOrEmpty(dataB64)) continue;
                             byte[] fromBytes = Convert.FromBase64String(fromAddr);
                             byte[] data = Convert.FromBase64String(dataB64);
+                            IPEndPoint fromEndpoint = AddrToEndPoint(fromBytes);
+                            if (!IsNoiseDataFrame(data) ||
+                                !TryDecryptNoisePacket(data, fromEndpoint, out data))
+                                continue; // HTTP relay must never inject plaintext peer data.
                             long deliverAt = Environment.TickCount64 + SimulatedLatencyMs;
                             _rxQueue.Enqueue((data, fromBytes, deliverAt));
                         }
@@ -1706,9 +1747,16 @@ public sealed partial class AdaptXNode : IAsyncDisposable
                 // re-encrypt for the next direct neighbor.
                 if (_udp != null)
                 {
-                    if (!isStun) EnsureNoiseHello(ep);
-                    if (!isStun && TryEncryptNoisePacket(data, dataLen, ep, out var encrypted))
+                    if (!isStun)
+                    {
+                        EnsureNoiseHello(ep);
+                        if (!TryEncryptNoisePacket(data, dataLen, ep, out var encrypted))
+                        {
+                            QueueNoisePacket(ep, data, dataLen);
+                            continue; // queue until Noise IK completes; never fall back to plaintext
+                        }
                         wireData = encrypted;
+                    }
                     _udp.Send(wireData, wireData.Length, ep);
                     if (logJoin)
                         Console.WriteLine($"[UDP TX] JOIN to={ep} bytes={wireData.Length} punchOpen={punchOpen}");
@@ -1720,13 +1768,14 @@ public sealed partial class AdaptXNode : IAsyncDisposable
 
                 // Send via HTTP relay: when explicitly in HTTP mode, or auto-fallback after punch failure
                 bool useRelay = _relayFallbackPeers.ContainsKey($"{ep.Address}:{ep.Port}") || (_isHttpTransport && !punchOpen);
-                if (useRelay && !isStun && !string.IsNullOrEmpty(_httpRelayUrl))
+                if (useRelay && !isStun && IsNoiseDataFrame(wireData) &&
+                    !string.IsNullOrEmpty(_httpRelayUrl))
                 {
                     var req = new
                     {
                         from = NodeIdString,
                         to = $"{ep.Address}:{ep.Port}",
-                        data = Convert.ToBase64String(data, 0, dataLen)
+                        data = Convert.ToBase64String(wireData)
                     };
                     var json = System.Text.Json.JsonSerializer.Serialize(req);
                     using var content = new StringContent(json, System.Text.Encoding.UTF8, "application/json");

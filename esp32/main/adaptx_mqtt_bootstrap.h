@@ -4,8 +4,8 @@
  *
  * Shared MQTT 3.1.1 bootstrap protocol for Adapt-X (ESP32 side).
  * Uses 30 retained slots (adaptx/v1/<swarm>/boot/0..29) with Last Will (LWT)
- * empty-retained auto-cleanup on abrupt disconnect, HMAC-SHA256 integrity tag,
- * and ephemeral punch signaling (adaptx/v1/<swarm>/punch/<nodeIdHex>).
+ * empty-retained auto-cleanup on abrupt disconnect, plus ephemeral punch
+ * signaling (adaptx/v1/<swarm>/punch/<nodeIdHex>). MQTT is discovery-only.
  *
  * Wire format matches src/AdaptX.Net/MqttBootstrapClient.cs byte-for-byte.
  */
@@ -22,7 +22,6 @@
 #define ADAPTX_MQTT_MIN_VALID_UNIX_SEC  1700000000LL
 #define ADAPTX_MQTT_NODE_ID_HEX_MAX     33u
 #define ADAPTX_MQTT_PAYLOAD_MAX         128u
-#define ADAPTX_MQTT_TAG_HEX_LEN         16u
 
 typedef struct {
     bool     occupied;
@@ -44,18 +43,14 @@ void adaptx_mqtt_format_node_id(uint64_t node_id, char out_hex[17]);
 /* Deterministic FNV-1a 32-bit hash modulo 30 (matches .NET ComputePreferredSlot). */
 int adaptx_mqtt_preferred_slot(const char *node_id_hex);
 
-/* Computes uppercase 16-char hex of first 8 bytes of HMAC-SHA256(key, core). */
-bool adaptx_mqtt_compute_tag16(const char *swarm_id, const char *core,
-                               char out_tag16[ADAPTX_MQTT_TAG_HEX_LEN + 1]);
-
-/* Formats AX1|<NODE_ID_HEX>|<IPv4:PORT>|<UNIX_SEC>|<VER>|<TAG16>. */
-int adaptx_mqtt_format_slot(const char *swarm_id, const char *node_id_hex,
+/* Formats AX2|<NODE_ID_HEX>|<IPv4:PORT>|<UNIX_SEC>|<VER>. */
+int adaptx_mqtt_format_slot(const char *node_id_hex,
                             const uint8_t ep4[6], int64_t unix_sec,
                             int32_t version, char *out_buf, size_t out_size);
 
-/* Parses and verifies HMAC-SHA256 tag of an AX1| slot payload. */
-bool adaptx_mqtt_parse_slot(const char *swarm_id, const char *payload,
-                            size_t payload_len, adaptx_mqtt_slot_t *out_slot);
+/* Parses an untrusted AX2 bootstrap candidate; UDP PING/PONG verifies reachability. */
+bool adaptx_mqtt_parse_slot(const char *payload, size_t payload_len,
+                            adaptx_mqtt_slot_t *out_slot);
 
 /* Formats P1|<FROM_NODE_ID_HEX>|<IPv4:PORT>. */
 int adaptx_mqtt_format_punch(const char *from_id_hex, const uint8_t from_ep4[6],
@@ -77,7 +72,6 @@ int adaptx_mqtt_pick_slot(const adaptx_mqtt_slot_table_t *table,
 
 /* Updates table slot from an incoming boot/<slot> payload (empty clears). */
 bool adaptx_mqtt_table_apply(adaptx_mqtt_slot_table_t *table, int slot_index,
-                             const char *swarm_id,
                              const char *payload, size_t payload_len,
                              adaptx_mqtt_slot_t *out_parsed,
                              bool *out_cleared);

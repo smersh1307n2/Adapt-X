@@ -149,6 +149,44 @@ public sealed class UdpBootstrapIntegrationTests
     }
 
     [Fact]
+    public async Task NoiseIkTrustStore_PinsFirstKeyAndRejectsReplacementAfterRestart()
+    {
+        ulong localNodeId = BitConverter.ToUInt64(Guid.NewGuid().ToByteArray(), 0);
+        if (localNodeId == 0) localNodeId = 1;
+        const ulong remoteNodeId = 0xD00DFEED12345678;
+        string trustPath = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "AdaptX", "identity", $"{localNodeId:X16}.peers");
+        if (File.Exists(trustPath))
+            throw new InvalidOperationException("Generated test NodeID unexpectedly collides with an existing trust store.");
+
+        byte[] firstKey = Enumerable.Repeat((byte)0x31, 32).ToArray();
+        byte[] replacementKey = Enumerable.Repeat((byte)0x72, 32).ToArray();
+        MethodInfo trust = typeof(AdaptXNode).GetMethod(
+            "TrustNoiseIdentity", BindingFlags.Instance | BindingFlags.NonPublic)!;
+
+        try
+        {
+            await using (var node = new AdaptXNode(CreateOptions(localNodeId)))
+            {
+                Assert.True((bool)trust.Invoke(node, [remoteNodeId, firstKey])!);
+                Assert.True((bool)trust.Invoke(node, [remoteNodeId, firstKey])!);
+                Assert.False((bool)trust.Invoke(node, [remoteNodeId, replacementKey])!);
+            }
+
+            await using (var restarted = new AdaptXNode(CreateOptions(localNodeId)))
+            {
+                Assert.False((bool)trust.Invoke(restarted, [remoteNodeId, replacementKey])!);
+                Assert.True((bool)trust.Invoke(restarted, [remoteNodeId, firstKey])!);
+            }
+        }
+        finally
+        {
+            try { if (File.Exists(trustPath)) File.Delete(trustPath); } catch { }
+        }
+    }
+
+    [Fact]
     public async Task SendToNodeAsync_MaxInteropPayload_IsDeliveredOverNoiseIk()
     {
         await using var sender = new AdaptXNode(CreateOptions(0x1111222233334444));

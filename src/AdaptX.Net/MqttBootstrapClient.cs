@@ -8,7 +8,6 @@ using System.Globalization;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
-using System.Security.Cryptography;
 using System.Text;
 
 namespace AdaptX.Net;
@@ -259,7 +258,7 @@ internal sealed class MqttBootstrapClient : IAsyncDisposable
 
         long unixSec = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         string topic = $"{_baseTopic}/boot/{slotToUse}";
-        string payload = FormatSlot(_swarmId, _nodeIdHex, ep, unixSec, versionToUse);
+        string payload = FormatSlot(_nodeIdHex, ep, unixSec, versionToUse);
 
         await _sendLock.WaitAsync(ct).ConfigureAwait(false);
         try
@@ -335,7 +334,7 @@ internal sealed class MqttBootstrapClient : IAsyncDisposable
             }
 
             string text = Encoding.ASCII.GetString(payloadBytes);
-            if (!TryParseSlot(_swarmId, text, out var entry))
+            if (!TryParseSlot(text, out var entry))
                 return;
 
             lock (_stateLock)
@@ -374,18 +373,14 @@ internal sealed class MqttBootstrapClient : IAsyncDisposable
         }
     }
 
-    internal static string FormatSlot(string swarmId, string nodeIdHex, IPEndPoint ep, long unixSec, int version)
-    {
-        string core = $"AX1|{nodeIdHex.ToUpperInvariant()}|{ep.Address}:{ep.Port}|{unixSec}|{version}";
-        string tag = ComputeTag16(swarmId, core);
-        return $"{core}|{tag}";
-    }
+    internal static string FormatSlot(string nodeIdHex, IPEndPoint ep, long unixSec, int version)
+        => $"AX2|{nodeIdHex.ToUpperInvariant()}|{ep.Address}:{ep.Port}|{unixSec}|{version}";
 
-    private static bool TryParseSlot(string swarmId, string text, out SlotEntry entry)
+    private static bool TryParseSlot(string text, out SlotEntry entry)
     {
         entry = null!;
         string[] parts = text.Split('|');
-        if (parts.Length != 6 || parts[0] != "AX1") return false;
+        if (parts.Length != 5 || parts[0] != "AX2") return false;
         string nodeId = parts[1].ToUpperInvariant();
         if (!IsValidNodeIdHex(nodeId)) return false;
         if (!TrySplitHostPort(parts[2], out string ipStr, out int port) ||
@@ -396,11 +391,6 @@ internal sealed class MqttBootstrapClient : IAsyncDisposable
         if (!long.TryParse(parts[3], NumberStyles.None, CultureInfo.InvariantCulture, out long ts))
             return false;
         if (!int.TryParse(parts[4], NumberStyles.Integer, CultureInfo.InvariantCulture, out int ver) || ver < 1)
-            return false;
-
-        string core = $"{parts[0]}|{nodeId}|{parts[2]}|{parts[3]}|{parts[4]}";
-        string expected = ComputeTag16(swarmId, core);
-        if (!string.Equals(parts[5], expected, StringComparison.OrdinalIgnoreCase))
             return false;
 
         entry = new SlotEntry(nodeId, new IPEndPoint(ip, port), ts, ver, DateTime.UtcNow);
@@ -447,13 +437,6 @@ internal sealed class MqttBootstrapClient : IAsyncDisposable
                 return false;
         }
         return true;
-    }
-
-    private static string ComputeTag16(string swarmId, string core)
-    {
-        byte[] key = Encoding.UTF8.GetBytes($"ADAPTX-MQTT-V1\n{swarmId}");
-        byte[] hash = HMACSHA256.HashData(key, Encoding.ASCII.GetBytes(core));
-        return Convert.ToHexString(hash.AsSpan(0, 8));
     }
 
     private static bool TrySplitHostPort(string hostPort, out string host, out int port)
