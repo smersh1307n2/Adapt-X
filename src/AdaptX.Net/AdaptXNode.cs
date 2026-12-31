@@ -561,6 +561,9 @@ public sealed partial class AdaptXNode : IAsyncDisposable
         }
     }
 
+    private static bool IsBootstrapPongPacket(byte[] packet, int packetLen) =>
+        packetLen == 49 && packet.Length >= 49 && packet[0] == 0x02;
+
     private bool IsValidBootstrapPing(byte[] packet)
     {
         if (packet.Length < 32 || packet.Length > _maxPacket || packet[0] != 0x01 ||
@@ -1760,10 +1763,16 @@ public sealed partial class AdaptXNode : IAsyncDisposable
                         EnsureNoiseHello(ep);
                         if (!TryEncryptNoisePacket(data, dataLen, ep, out var encrypted))
                         {
-                            QueueNoisePacket(ep, data, dataLen);
-                            continue; // queue until Noise IK completes; never fall back to plaintext
+                            if (!IsBootstrapPongPacket(data, dataLen))
+                            {
+                                QueueNoisePacket(ep, data, dataLen);
+                                continue; // queue until Noise IK completes; never fall back to plaintext
+                            }
                         }
-                        wireData = encrypted;
+                        else
+                        {
+                            wireData = encrypted;
+                        }
                     }
                     _udp.Send(wireData, wireData.Length, ep);
                     if (logJoin)

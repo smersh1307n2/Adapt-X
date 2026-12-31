@@ -98,6 +98,8 @@ public sealed partial class AdaptXNode
         public ulong RemoteNodeId;
         public ulong RemoteBootNonce;
         public ulong PendingRemoteBootNonce;
+        public DateTime LastActiveRekeyStartUtc;
+        public DateTime LastActiveResponderAttemptUtc;
         public DateTime LastHelloSentUtc;
         public DateTime LastMessage1SentUtc;
         public int HandshakeRetries;
@@ -130,6 +132,10 @@ public sealed partial class AdaptXNode
         packet[3] == (byte)magic[3];
 
     private const int MaxNoisePeers = 8;
+    private const int MaxActiveRekeyRetries = 10;
+    private static readonly TimeSpan ActiveRekeyStartCooldown = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan ActiveRekeyResponderTtl = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan ActiveResponderAttemptCooldown = TimeSpan.FromSeconds(1);
 
     private NoisePeerSession? GetNoisePeerLocked(IPEndPoint ep)
     {
@@ -214,6 +220,8 @@ public sealed partial class AdaptXNode
         peer.HelloSent = false;
         peer.LastHelloSentUtc = DateTime.MinValue;
         peer.PendingRemoteBootNonce = 0;
+        peer.LastActiveRekeyStartUtc = DateTime.MinValue;
+        peer.LastActiveResponderAttemptUtc = DateTime.MinValue;
     }
 
     private static void CancelNoiseInitiator(NoisePeerSession peer)
@@ -249,6 +257,8 @@ public sealed partial class AdaptXNode
             peer.RemoteBootNonce = peer.PendingRemoteBootNonce;
             peer.PendingRemoteBootNonce = 0;
         }
+        peer.LastActiveRekeyStartUtc = DateTime.MinValue;
+        peer.LastActiveResponderAttemptUtc = DateTime.MinValue;
         if (peer.LastResponderMessage1 != null)
             CryptographicOperations.ZeroMemory(peer.LastResponderMessage1);
         if (peer.LastResponderMessage2 != null)
@@ -314,7 +324,16 @@ public sealed partial class AdaptXNode
                 {
                     if (hasActiveSession)
                     {
+                        DateTime now = DateTime.UtcNow;
+                        // Unauthenticated HELLO must not abort an in-flight rekey or
+                        // trigger unbounded X25519 work on rotating boot nonces.
+                        if (peer.InitiatorPending)
+                            return true;
+                        if (peer.LastActiveRekeyStartUtc != DateTime.MinValue &&
+                            now - peer.LastActiveRekeyStartUtc < ActiveRekeyStartCooldown)
+                            return true;
                         peer.PendingRemoteBootNonce = remoteBootNonce;
+                        peer.LastActiveRekeyStartUtc = now;
                         CancelNoiseInitiator(peer);
                     }
                     else
@@ -356,10 +375,26 @@ public sealed partial class AdaptXNode
                     return true; // Exact retransmission only; resend the cached M2.
                 }
                 // A fresh M1 on an active session is accepted only after HELLO
-                // advertised a new boot nonce; this blocks replayed stale M1s.
-                if (peer.TxKey is { Length: 32 } && peer.RxKey is { Length: 32 } &&
-                    peer.PendingRemoteBootNonce == 0)
-                    return true;
+                // advertised a new boot nonce; expire stale pending nonces and
+                // rate-limit responder DH work against spoofed M1 floods.
+                if (peer.TxKey is { Length: 32 } && peer.RxKey is { Length: 32 })
+                {
+                    if (peer.PendingRemoteBootNonce == 0)
+                        return true;
+                    DateTime now = DateTime.UtcNow;
+                    if (peer.LastActiveRekeyStartUtc != DateTime.MinValue &&
+                        now - peer.LastActiveRekeyStartUtc >= ActiveRekeyResponderTtl)
+                    {
+                        peer.PendingRemoteBootNonce = 0;
+                        peer.LastActiveRekeyStartUtc = DateTime.MinValue;
+                        peer.LastActiveResponderAttemptUtc = DateTime.MinValue;
+                        return true;
+                    }
+                    if (peer.LastActiveResponderAttemptUtc != DateTime.MinValue &&
+                        now - peer.LastActiveResponderAttemptUtc < ActiveResponderAttemptCooldown)
+                        return true;
+                    peer.LastActiveResponderAttemptUtc = now;
+                }
                 if (RespondNoiseLocked(ep, peer, message1))
                     return true;
             }
@@ -542,28 +577,47 @@ public sealed partial class AdaptXNode
                 bool hasActiveSession = peer.TxKey is { Length: 32 } && peer.RxKey is { Length: 32 };
                 if (peer.InitiatorPending && peer.PendingMessage1 is { Length: > 0 })
                 {
-                    if (now - peer.LastMessage1SentUtc < TimeSpan.FromSeconds(1)) continue;
+                    bool isActiveRekey = hasActiveSession && peer.PendingRemoteBootNonce != 0;
+                    TimeSpan retryInterval = isActiveRekey && peer.HandshakeRetries > 5
+                        ? TimeSpan.FromSeconds(2)
+                        : TimeSpan.FromSeconds(1);
+                    if (now - peer.LastMessage1SentUtc < retryInterval) continue;
                     if (peer.HandshakeRetries >= 5 && !hasActiveSession)
                     {
                         ResetNoisePeerSession(peer);
                         SendNoiseHelloLocked(peer.Endpoint, peer);
+                    }
+                    else if (isActiveRekey && peer.HandshakeRetries >= MaxActiveRekeyRetries)
+                    {
+                        // Stop retrying an unconfirmed rekey while preserving the live
+                        // session; a truly restarted peer can retrigger on its next HELLO.
+                        CancelNoiseInitiator(peer);
+                        peer.PendingRemoteBootNonce = 0;
+                        peer.LastActiveRekeyStartUtc = DateTime.MinValue;
                     }
                     else
                     {
                         // Repeat HELLO as well as the exact M1: the first HELLO may
                         // be lost, and an active responder needs the new boot nonce
                         // before it will accept a fresh M1.
-                        if (hasActiveSession && peer.PendingRemoteBootNonce != 0)
+                        if (isActiveRekey)
                             SendNoiseHelloLocked(peer.Endpoint, peer);
-                        // Keep the exact M1 during active rekey. The responder may
-                        // already have committed and will replay its cached M2.
-                        if (peer.HandshakeRetries >= 5)
-                            peer.HandshakeRetries = 0;
                         SendNoiseMessage1Locked(peer.Endpoint, peer);
                     }
                     continue;
                 }
-                if (hasActiveSession) continue;
+                if (hasActiveSession)
+                {
+                    if (peer.PendingRemoteBootNonce != 0 &&
+                        peer.LastActiveRekeyStartUtc != DateTime.MinValue &&
+                        now - peer.LastActiveRekeyStartUtc >= ActiveRekeyResponderTtl)
+                    {
+                        peer.PendingRemoteBootNonce = 0;
+                        peer.LastActiveRekeyStartUtc = DateTime.MinValue;
+                        peer.LastActiveResponderAttemptUtc = DateTime.MinValue;
+                    }
+                    continue;
+                }
                 if (peer.RemoteStaticPublic.Length == 32 &&
                     (!peer.HelloSent || now - peer.LastHelloSentUtc >= TimeSpan.FromSeconds(2)))
                 {
