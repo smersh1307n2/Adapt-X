@@ -74,7 +74,6 @@ while (!cts.IsCancellationRequested)
                 if (zcCount < 2) zcCount = 2;
                 if (zcCount > 50) zcCount = 50;
                 await DemoScenario.RunZeroConfigAsync(
-                    GetScenarioCryptoKey(),
                     zcCount,
                     cts.Token);
                 break;
@@ -91,7 +90,6 @@ while (!cts.IsCancellationRequested)
                 if (mhPairs < 1)   mhPairs = 1;
                 if (mhPairs > mhCount / 2) mhPairs = Math.Max(1, mhCount / 2);
                 await DemoScenario.RunMultiHopNodeIdAsync(
-                    GetScenarioCryptoKey(),
                     mhCount, mhPairs,
                     cts.Token);
                 break;
@@ -326,16 +324,6 @@ AdaptXLogger.Log(LogCategory.System, "Goodbye.");
 // Helpers
 // ═══════════════════════════════════════════
 
-static byte[] GetScenarioCryptoKey()
-{
-    string? keyHex = Environment.GetEnvironmentVariable("ADAPTX_CRYPTO_KEY");
-    if (string.IsNullOrWhiteSpace(keyHex))
-        return System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
-    if (keyHex.Length != 64)
-        throw new ArgumentException("ADAPTX_CRYPTO_KEY must contain exactly 64 hexadecimal characters.");
-    return Convert.FromHexString(keyHex);
-}
-
 static DemoNode CreateInteractiveNode(string[] parts, string? beaconUrl = null, string? relayUrl = null)
 {
     // Keep the default desktop identity stable across restarts
@@ -349,41 +337,21 @@ static DemoNode CreateInteractiveNode(string[] parts, string? beaconUrl = null, 
         : LoadOrCreateDesktopNodeId();
     int port = parts.Length > 2 ? int.Parse(parts[2]) : 9000;
 
-    byte[]? key = null;
-    if (parts.Length > 3)
-    {
-        string keyHex = parts[3];
-        if (keyHex.Length != 64)
-            throw new ArgumentException("Crypto key must be exactly 64 hexadecimal characters.");
-        key = Convert.FromHexString(keyHex);
-    }
-    else
-    {
-        string? keyHex = Environment.GetEnvironmentVariable("ADAPTX_CRYPTO_KEY");
-        if (!string.IsNullOrWhiteSpace(keyHex))
-        {
-            if (keyHex.Length != 64)
-                throw new ArgumentException("ADAPTX_CRYPTO_KEY must contain exactly 64 hexadecimal characters.");
-            key = Convert.FromHexString(keyHex);
-        }
-    }
-
     // Relay is only enabled when explicitly requested via "relay <url>" command.
-    // LAN multicast discovery is disabled for the MQTT-only experiment.
+    // LAN multicast discovery remains enabled by default; disable it only for isolated WAN tests.
     bool isHttp = relayUrl != null;
 
     var opts = new AdaptXNodeOptions
     {
         NodeId              = nodeId,
         BindPort            = port,
-        CryptoKey           = string.Equals(Environment.GetEnvironmentVariable("ADAPTX_DISABLE_CRYPTO"), "1", StringComparison.Ordinal) ? null : key,
-        LanDiscoveryEnabled = false,
+        LanDiscoveryEnabled = true,
         StunServerHost      = "141.147.40.125",
         StunServerPort      = 3478,
         Transport           = isHttp ? AdaptXTransport.Http : AdaptXTransport.Udp,
         HttpRelayUrl        = relayUrl,
         BeaconUrl           = beaconUrl,
-        MqttSwarmId = Environment.GetEnvironmentVariable("ADAPTX_MQTT_SWARM_ID") ?? "adaptx-mqtt-local-csharp-test-v1",
+        MqttSwarmId = Environment.GetEnvironmentVariable("ADAPTX_MQTT_SWARM_ID") ?? "adaptx-public-v1",
         MqttAdvertiseLocalEndpoint = string.Equals(Environment.GetEnvironmentVariable("ADAPTX_MQTT_ADVERTISE_LOCAL"), "1", StringComparison.Ordinal),
         HttpBootstrapUrl    = isHttp && relayUrl != null ? $"{relayUrl.TrimEnd('/')}/seeds.json" : null,
     };

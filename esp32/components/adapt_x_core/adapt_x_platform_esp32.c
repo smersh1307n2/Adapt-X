@@ -24,6 +24,7 @@
 #include "mbedtls/poly1305.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "nvs.h"
 #include "lwip/udp.h"
 #include <string.h>
 
@@ -37,6 +38,7 @@ static const char* TAG = "adaptx_platform";
 
 static int32_t esp32_crypto_encrypt(const uint8_t* key,
                                     const uint8_t* nonce,
+                                    const uint8_t* aad, uint16_t aad_len,
                                     uint8_t* buf, uint16_t len, uint16_t buf_max,
                                     void* ctx) {
     (void)ctx;
@@ -65,7 +67,7 @@ static int32_t esp32_crypto_encrypt(const uint8_t* key,
         &chachapoly_ctx,
         len,            /* plaintext length */
         nonce,          /* 12-byte nonce */
-        NULL, 0,        /* no AAD */
+        aad, aad_len,    /* authenticated route metadata */
         buf,            /* plaintext input */
         tmp,            /* ciphertext output */
         buf + len       /* 16-byte tag output */
@@ -85,6 +87,7 @@ static int32_t esp32_crypto_encrypt(const uint8_t* key,
 
 static int32_t esp32_crypto_decrypt(const uint8_t* key,
                                     const uint8_t* nonce,
+                                    const uint8_t* aad, uint16_t aad_len,
                                     uint8_t* buf, uint16_t len,
                                     void* ctx) {
     (void)ctx;
@@ -113,7 +116,7 @@ static int32_t esp32_crypto_decrypt(const uint8_t* key,
         &chachapoly_ctx,
         ciphertext_len, /* ciphertext length */
         nonce,          /* 12-byte nonce */
-        NULL, 0,        /* no AAD */
+        aad, aad_len,    /* authenticated route metadata */
         buf + ciphertext_len, /* 16-byte tag input */
         buf,            /* ciphertext input */
         tmp             /* plaintext output */
@@ -143,6 +146,31 @@ static int32_t esp32_random_bytes(uint8_t* out, uint16_t len, void* ctx) {
     return (int32_t)len;
 }
 
+/* Stable Noise static identity, isolated from Bootstrap and app secrets. */
+static int32_t esp32_identity_load(uint8_t private_key[32], void* ctx) {
+    (void)ctx;
+    if (!private_key) return -1;
+    nvs_handle_t h;
+    if (nvs_open("adaptx_id", NVS_READONLY, &h) != ESP_OK) return 0;
+    size_t len = 0;
+    esp_err_t err = nvs_get_blob(h, "x25519", NULL, &len);
+    if (err == ESP_ERR_NVS_NOT_FOUND) { nvs_close(h); return 0; }
+    if (err != ESP_OK || len != 32) { nvs_close(h); return -1; }
+    len = 32;
+    err = nvs_get_blob(h, "x25519", private_key, &len);
+    nvs_close(h);
+    return (err == ESP_OK && len == 32) ? 32 : -1;
+}
+static int32_t esp32_identity_store(const uint8_t private_key[32], void* ctx) {
+    (void)ctx;
+    if (!private_key) return -1;
+    nvs_handle_t h;
+    if (nvs_open("adaptx_id", NVS_READWRITE, &h) != ESP_OK) return -1;
+    esp_err_t err = nvs_set_blob(h, "x25519", private_key, 32);
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    return err == ESP_OK ? 0 : -1;
+}
 adaptx_platform_t adaptx_esp32_platform(void) {
     adaptx_platform_t p;
     memset(&p, 0, sizeof(p));
@@ -151,6 +179,8 @@ adaptx_platform_t adaptx_esp32_platform(void) {
     p.crypto_encrypt = esp32_crypto_encrypt;
     p.crypto_decrypt = esp32_crypto_decrypt;
     p.random_bytes   = esp32_random_bytes;
+    p.identity_load = esp32_identity_load;
+    p.identity_store = esp32_identity_store;
 
     /* on_tx, on_stun_tx: set by application after getting UDP socket */
     /* p.on_tx       = your_udp_send_fn;   */

@@ -145,7 +145,7 @@ public class BloomTests : IDisposable
     public void Dispose() => _core.Dispose();
 }
 
-public class CryptoTests : IDisposable
+public class NoiseTests : IDisposable
 {
     // Each WasmCore owns an independent WASM instance and therefore an independent
     // static ADAPT-X node. Two nodes in one module would alias the same g_node.
@@ -154,56 +154,123 @@ public class CryptoTests : IDisposable
     private readonly int _nodeA;
     private readonly int _nodeB;
 
-    public CryptoTests()
+    public NoiseTests()
     {
         _nodeA = _coreA.NodeCreate(0xAABBCCDDEEFF0011, 1);
         _nodeB = _coreB.NodeCreate(0x1122334455667788, 1);
     }
 
     [Fact]
-    public void ChaCha20_RoundTrip_Succeeds()
+    public void NoiseIk_CacophonyHandshakeVector_Matches()
     {
-        int bufA = _coreA.WireGetBuf();
-        int keyPtrA = bufA;
-        int msgPtrA = bufA + 64;
+        int a = _coreA.WireGetBuf();
+        int b = _coreB.WireGetBuf();
 
-        int bufB = _coreB.WireGetBuf();
-        int keyPtrB = bufB;
-        int cipherPtrB = bufB + 128;
+        int siPriv = a + 0, siPub = a + 32, srPubA = a + 64, eiPriv = a + 96;
+        int credI = a + 128, msg1A = a + 256, stateA = a + 1024;
+        int peerCredR = a + 1280, peerCredRLen = a + 1344;
+        int txA = a + 1360, rxA = a + 1392, hashA = a + 1424;
+        int msg2A = a + 1504;
 
-        byte[] key = new byte[32];
-        for (int i = 0; i < key.Length; i++) key[i] = (byte)(0xAB ^ i);
-        _coreA.WriteBytes(keyPtrA, key);
-        _coreB.WriteBytes(keyPtrB, key);
+        int srPriv = b + 0, srPub = b + 32, erPriv = b + 64, credR = b + 128;
+        int msg1B = b + 256, msg2B = b + 512, stateB = b + 1024;
+        int peerStaticB = b + 1280, peerCredIB = b + 1312, peerCredILen = b + 1376;
+        int txB = b + 1392, rxB = b + 1424, hashB = b + 1456;
 
-        // Crypto must fail closed until each node restores a durable nonce counter.
-        Assert.Equal(-1, _coreA.CryptoEnable(_nodeA, keyPtrA, 32));
-        Assert.Equal(0, _coreA.CryptoSetTxCounter(_nodeA, 1));
-        Assert.Equal(0, _coreB.CryptoSetTxCounter(_nodeB, 1));
-        Assert.Equal(0, _coreA.CryptoEnable(_nodeA, keyPtrA, 32));
-        Assert.Equal(0, _coreB.CryptoEnable(_nodeB, keyPtrB, 32));
+        byte[] si = Convert.FromHexString("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+        byte[] sr = Convert.FromHexString("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20");
+        byte[] ei = Convert.FromHexString("202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f");
+        byte[] er = Convert.FromHexString("4142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60");
+        byte[] payloadI = Convert.FromHexString("746573745f6d73675f30");
+        byte[] payloadR = Convert.FromHexString("746573745f6d73675f31");
 
-        string plaintext = "ADAPT-X secure message!";
-        byte[] msg = Encoding.UTF8.GetBytes(plaintext);
-        _coreA.WriteBytes(msgPtrA, msg);
+        _coreA.WriteBytes(siPriv, si);
+        _coreA.WriteBytes(eiPriv, ei);
+        _coreB.WriteBytes(srPriv, sr);
+        _coreB.WriteBytes(erPriv, er);
+        _coreA.WriteBytes(credI, payloadI);
+        _coreB.WriteBytes(credR, payloadR);
 
-        var holoBTuple = _coreB.NodeGetHoloId(_nodeB);
-        int encLen = _coreA.CryptoEncrypt(_nodeA, holoBTuple.lo, holoBTuple.hi,
-                                           msgPtrA, (ushort)msg.Length, 256);
-        Assert.Equal(msg.Length + 28, encLen);
+        Assert.Equal(0, _coreA.X25519Public(siPriv, siPub));
+        Assert.Equal(0, _coreB.X25519Public(srPriv, srPub));
+        _coreA.WriteBytes(srPubA, _coreB.ReadBytes(srPub, 32));
 
-        byte[] ciphertext = _coreA.ReadBytes(msgPtrA, encLen);
-        Assert.NotEqual(msg, ciphertext.AsSpan(0, msg.Length).ToArray());
+        int msg1Len = _coreA.NoiseIkInitiatorStart(stateA, siPriv, siPub, srPubA,
+            eiPriv, credI, (ushort)payloadI.Length, msg1A, 512);
+        Assert.Equal(106, msg1Len);
+        byte[] msg1 = _coreA.ReadBytes(msg1A, msg1Len);
+        Assert.Equal(Convert.ToHexString(Convert.FromHexString("358072d6365880d1aeea329adf9121383851ed21a28e3b75e965d0d2cd1662544f8445e5dc2467b1e32653192d05dee85c4781bf0dd8d33ceebb5905a7a069f09e0d3f2cad1c842930a762eb75e528270337527f958f92050deefa1892482d74328fee90d08201bba3cc")), Convert.ToHexString(msg1));
 
-        _coreB.WriteBytes(cipherPtrB, ciphertext);
-        var holoATuple = _coreA.NodeGetHoloId(_nodeA);
-        int decLen = _coreB.CryptoDecrypt(_nodeB, holoATuple.lo, holoATuple.hi,
-                                           cipherPtrB, (ushort)encLen);
-        Assert.Equal(msg.Length, decLen);
+        _coreB.WriteBytes(msg1B, msg1);
+        int msg2Len = _coreB.NoiseIkResponderRespond(stateB, srPriv, srPub, erPriv,
+            msg1B, (ushort)msg1Len, credR, (ushort)payloadR.Length, msg2B, 512,
+            peerStaticB, peerCredIB, 64, peerCredILen, txB, rxB, hashB);
+        Assert.Equal(58, msg2Len);
+        byte[] msg2 = _coreB.ReadBytes(msg2B, msg2Len);
+        Assert.Equal(Convert.ToHexString(Convert.FromHexString("64b101b1d0be5a8704bd078f9895001fc03e8e9f9522f188dd128d9846d48466cb4a35db52355821787bb891112ba10f4d3dfe08b27d634db8af")), Convert.ToHexString(msg2));
+        Assert.Equal(_coreA.ReadBytes(siPub, 32), _coreB.ReadBytes(peerStaticB, 32));
+        Assert.Equal(payloadI, _coreB.ReadBytes(peerCredIB, ReadU16(_coreB, peerCredILen)));
 
-        byte[] decrypted = _coreB.ReadBytes(cipherPtrB, decLen);
-        string decoded = Encoding.UTF8.GetString(decrypted);
-        Assert.Equal(plaintext, decoded);
+        _coreA.WriteBytes(msg2A, msg2);
+        int peerPayloadRLen = _coreA.NoiseIkInitiatorFinish(stateA, msg2A,
+            (ushort)msg2Len, peerCredR, 64, peerCredRLen, txA, rxA, hashA);
+        Assert.Equal(payloadR.Length, peerPayloadRLen);
+        Assert.Equal(payloadR, _coreA.ReadBytes(peerCredR, peerPayloadRLen));
+        Assert.Equal(payloadR.Length, ReadU16(_coreA, peerCredRLen));
+
+        const string expectedHash = "A45384E03775B01F8E02AFE5AF7262E461E173EEDB8584746694C8F269E4F959";
+        const string expectedIToR = "C8581ACB20F533BC056B5957E599CD955D476B5C5285B1C3C913F3C39F851BB6";
+        const string expectedRToI = "B217544F7669FA3AC2FFC54D531A154DB0FA90331717A658AABD51481FEC928A";
+        Assert.Equal(expectedHash, Convert.ToHexString(_coreA.ReadBytes(hashA, 32)));
+        Assert.Equal(expectedHash, Convert.ToHexString(_coreB.ReadBytes(hashB, 32)));
+        Assert.Equal(expectedIToR, Convert.ToHexString(_coreA.ReadBytes(txA, 32)));
+        Assert.Equal(expectedRToI, Convert.ToHexString(_coreA.ReadBytes(rxA, 32)));
+        Assert.Equal(expectedRToI, Convert.ToHexString(_coreB.ReadBytes(txB, 32)));
+        Assert.Equal(expectedIToR, Convert.ToHexString(_coreB.ReadBytes(rxB, 32)));
+
+        // The same handshake must fail closed for an unknown responder key,
+        // a modified first message, and a modified second message.
+        int wrongSrPriv = b + 1800, wrongSrPub = b + 1832, wrongSrPubA = a + 160;
+        byte[] wrongPrivate = Enumerable.Repeat((byte)0xA5, 32).ToArray();
+        _coreB.WriteBytes(wrongSrPriv, wrongPrivate);
+        Assert.Equal(0, _coreB.X25519Public(wrongSrPriv, wrongSrPub));
+        _coreA.WriteBytes(wrongSrPubA, _coreB.ReadBytes(wrongSrPub, 32));
+
+        int wrongKeyM1Len = _coreA.NoiseIkInitiatorStart(stateA, siPriv, siPub,
+            wrongSrPubA, eiPriv, credI, (ushort)payloadI.Length, msg1A, 512);
+        _coreB.WriteBytes(msg1B, _coreA.ReadBytes(msg1A, wrongKeyM1Len));
+        Assert.True(_coreB.NoiseIkResponderRespond(stateB, srPriv, srPub, erPriv,
+            msg1B, (ushort)wrongKeyM1Len, credR, (ushort)payloadR.Length, msg2B, 512,
+            peerStaticB, peerCredIB, 64, peerCredILen, txB, rxB, hashB) < 0);
+
+        int tamperedM1Len = _coreA.NoiseIkInitiatorStart(stateA, siPriv, siPub,
+            srPubA, eiPriv, credI, (ushort)payloadI.Length, msg1A, 512);
+        byte[] tamperedM1 = _coreA.ReadBytes(msg1A, tamperedM1Len);
+        tamperedM1[^1] ^= 0x80;
+        _coreB.WriteBytes(msg1B, tamperedM1);
+        Assert.True(_coreB.NoiseIkResponderRespond(stateB, srPriv, srPub, erPriv,
+            msg1B, (ushort)tamperedM1Len, credR, (ushort)payloadR.Length, msg2B, 512,
+            peerStaticB, peerCredIB, 64, peerCredILen, txB, rxB, hashB) < 0);
+
+        int validM1Len = _coreA.NoiseIkInitiatorStart(stateA, siPriv, siPub,
+            srPubA, eiPriv, credI, (ushort)payloadI.Length, msg1A, 512);
+        _coreB.WriteBytes(msg1B, _coreA.ReadBytes(msg1A, validM1Len));
+        int validM2Len = _coreB.NoiseIkResponderRespond(stateB, srPriv, srPub, erPriv,
+            msg1B, (ushort)validM1Len, credR, (ushort)payloadR.Length, msg2B, 512,
+            peerStaticB, peerCredIB, 64, peerCredILen, txB, rxB, hashB);
+        Assert.True(validM2Len > 0);
+        byte[] tamperedM2 = _coreB.ReadBytes(msg2B, validM2Len);
+        tamperedM2[^1] ^= 0x01;
+        _coreA.WriteBytes(msg2A, tamperedM2);
+        Assert.True(_coreA.NoiseIkInitiatorFinish(stateA, msg2A, (ushort)validM2Len,
+            peerCredR, 64, peerCredRLen, txA, rxA, hashA) < 0);
+
+
+        static ushort ReadU16(WasmCore core, int ptr)
+        {
+            byte[] value = core.ReadBytes(ptr, 2);
+            return (ushort)(value[0] | (value[1] << 8));
+        }
     }
 
     public void Dispose()

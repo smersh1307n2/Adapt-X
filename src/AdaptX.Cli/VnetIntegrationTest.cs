@@ -705,76 +705,10 @@ public static class VnetIntegrationTest
         bool t10 = rlen > 0 && addrRead.Length >= 4 && addrRead[0] == nodes[b].Addr[0];
         Console.WriteLine($"  Relay offer ok={(t10 ? "yes" : "no")}, addr={string.Join(".", addrRead)}\n");
 
-        // ═══ TEST 11: E2E ChaCha20 Encryption ═══
-        Console.WriteLine("━━━ TEST 11: E2E ChaCha20 Encryption ━━━");
-        int cryptoNodeA = 4;
-        int cryptoNodeB = 5;
-        bool t11 = false;
-
-        // Generate a 32-byte identity key for node A
-        byte[] identityKey = new byte[32];
-        for (int i = 0; i < 32; i++) identityKey[i] = (byte)(0xAB ^ i);
-
-        // Enable crypto on node A
-        int keyPtr = nodes[cryptoNodeA].Buf + 200;
-        nodes[cryptoNodeA].Core.WriteBytes(keyPtr, identityKey);
-        int enableResult = nodes[cryptoNodeA].Core.CryptoEnable(nodes[cryptoNodeA].Ptr, keyPtr, 32);
-        Console.WriteLine($"  Crypto enabled on N{cryptoNodeA} : {(enableResult >= 0 ? "✅" : "❌")}");
-
-        // Enable crypto on node B (same key — pre-shared for test)
-        int keyPtrB = nodes[cryptoNodeB].Buf + 200;
-        nodes[cryptoNodeB].Core.WriteBytes(keyPtrB, identityKey);
-        nodes[cryptoNodeB].Core.CryptoEnable(nodes[cryptoNodeB].Ptr, keyPtrB, 32);
-
-        // Plaintext message to encrypt
-        string plaintext = "ADAPT-X secure message!";
-        byte[] plaintextBytes = System.Text.Encoding.UTF8.GetBytes(plaintext);
-        Console.WriteLine($"  Plaintext              : \"{plaintext}\" ({plaintextBytes.Length} bytes)");
-
-        // Copy plaintext into node A's buffer
-        int msgPtr = nodes[cryptoNodeA].Buf + 300;
-        nodes[cryptoNodeA].Core.WriteBytes(msgPtr, plaintextBytes);
-
-        // Encrypt using node A's WASM core (peer = node B's HoloID)
-        var peerHoloB = nodes[cryptoNodeB].Core.NodeGetHoloId(nodes[cryptoNodeB].Ptr);
-        int encryptedLen = nodes[cryptoNodeA].Core.CryptoEncrypt(
-            nodes[cryptoNodeA].Ptr, peerHoloB.lo, peerHoloB.hi,
-            msgPtr, (ushort)plaintextBytes.Length, 256);
-        Console.WriteLine($"  Encrypted length       : {encryptedLen} bytes {(encryptedLen == plaintextBytes.Length + 28 ? "✅" : "❌")}");
-
-        if (encryptedLen > 0)
-        {
-            byte[] ciphertext = nodes[cryptoNodeA].Core.ReadBytes(msgPtr, encryptedLen);
-            bool isCipherDifferent = !ciphertext[..plaintextBytes.Length].SequenceEqual(plaintextBytes);
-            Console.WriteLine($"  Ciphertext ≠ plaintext : {(isCipherDifferent ? "✅" : "❌")}");
-            Console.WriteLine($"  Ciphertext (hex)       : {BitConverter.ToString(ciphertext).Replace("-", " ")}");
-
-            // Node B decrypts — needs node A's HoloID as peer
-            var holoA = nodes[cryptoNodeA].Core.NodeGetHoloId(nodes[cryptoNodeA].Ptr);
-            int msgPtrB = nodes[cryptoNodeB].Buf + 300;
-            nodes[cryptoNodeB].Core.WriteBytes(msgPtrB, ciphertext);
-
-            int decryptedLen = nodes[cryptoNodeB].Core.CryptoDecrypt(
-                nodes[cryptoNodeB].Ptr, holoA.lo, holoA.hi,
-                msgPtrB, (ushort)encryptedLen);
-            Console.WriteLine($"  Decrypted length       : {decryptedLen} bytes {(decryptedLen == plaintextBytes.Length ? "✅" : "❌")}");
-
-            if (decryptedLen == plaintextBytes.Length)
-            {
-                byte[] decrypted = nodes[cryptoNodeB].Core.ReadBytes(msgPtrB, decryptedLen);
-                string decryptedStr = System.Text.Encoding.UTF8.GetString(decrypted);
-                bool msgOk = decryptedStr == plaintext;
-                Console.WriteLine($"  Decrypted message      : \"{decryptedStr}\"");
-                Console.WriteLine($"  Message match          : {(msgOk ? "✅ correct" : "❌ mismatch")}");
-                t11 = isCipherDifferent && msgOk;
-            }
-        }
-        Console.WriteLine($"  {(t11 ? "✅ PASS" : "❌ FAIL")}\n");
-
         // ═══ SUMMARY ═══
-        bool[] tests = { t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11 };
+        bool[] tests = { t1, t2, t3, t4, t5, t6, t7, t8, t9, t10 };
         string[] names = { "Convergence", "Discovery", "ALPHA Broadcast",
-                           "Isolation", "BETA Broadcast", "P2P Routing", "Leave", "NAT Probe", "STUN Binding", "Relay Offer", "E2E Crypto" };
+                           "Isolation", "BETA Broadcast", "P2P Routing", "Leave", "NAT Probe", "STUN Binding", "Relay Offer" };
         Console.WriteLine("═══════════════════════════════════════════");
         int passed = 0;
         for (int i = 0; i < tests.Length; i++)

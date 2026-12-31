@@ -34,17 +34,11 @@ public static class DemoScenario
     public static async Task RunAsync(CancellationToken ct)
     {
         AdaptXLogger.Separator("ADAPT-X P2P Demo Scenario");
-
-        byte[] sharedKey = Enumerable.Range(0, 32)
-            .Select(i => (byte)(0xAD ^ i ^ 0x5A))
-            .ToArray();
-
-        // Create Node A (seed)
+// Create Node A (seed)
         var optA = new AdaptXNodeOptions
         {
             NodeId    = 0, // random
             BindPort  = 41000,
-            CryptoKey = sharedKey,
             LanDiscoveryEnabled = true,
         };
         await using var nodeA = new DemoNode(optA, "NODE-A");
@@ -54,7 +48,6 @@ public static class DemoScenario
         {
             NodeId    = 0, // random
             BindPort  = 41001,
-            CryptoKey = sharedKey,
             LanDiscoveryEnabled = true,
         };
         await using var nodeB = new DemoNode(optB, "NODE-B");
@@ -207,7 +200,6 @@ public static class DemoScenario
     /// NAT classification, and mesh relay are exercised through AdaptXNode.
     /// </summary>
     public static async Task RunZeroConfigAsync(
-        byte[] sharedKey,
         int nodeCount = 5,
         CancellationToken ct = default)
     {
@@ -225,8 +217,7 @@ public static class DemoScenario
             {
                 NodeId = 0,
                 BindPort = basePort + i,
-                CryptoKey = sharedKey,
-                LanDiscoveryEnabled = true,
+                    LanDiscoveryEnabled = true,
                 TickInterval = TimeSpan.FromMilliseconds(20),
             }));
         }
@@ -315,7 +306,6 @@ public static class DemoScenario
     }
 
     public static async Task RunMultiHopNodeIdAsync(
-        byte[] sharedKey,
         int nodeCount = 100,
         int testPairs = 30,
         CancellationToken ct = default)
@@ -338,8 +328,7 @@ public static class DemoScenario
             {
                 NodeId = 0,
                 BindPort = basePort + i,
-                CryptoKey = sharedKey,
-                LanDiscoveryEnabled = false,
+                    LanDiscoveryEnabled = false,
                 TickInterval = TimeSpan.FromMilliseconds(tickMs),
             }));
         }
@@ -627,17 +616,11 @@ public static class DemoScenario
     public static async Task RunSocketsAsync(CancellationToken ct)
     {
         AdaptXLogger.Separator("ADAPT-X Socket Test");
-
-        byte[] sharedKey = Enumerable.Range(0, 32)
-            .Select(i => (byte)(0xAD ^ i ^ 0x5A))
-            .ToArray();
-
-        // Create Server node
+// Create Server node
         var optServer = new AdaptXNodeOptions
         {
             NodeId    = 0,
             BindPort  = 42000,
-            CryptoKey = sharedKey,
             LanDiscoveryEnabled = true,
         };
         await using var server = new DemoNode(optServer, "SERVER");
@@ -647,7 +630,6 @@ public static class DemoScenario
         {
             NodeId    = 0,
             BindPort  = 42001,
-            CryptoKey = sharedKey,
             LanDiscoveryEnabled = true,
         };
         await using var client = new DemoNode(optClient, "CLIENT");
@@ -813,16 +795,11 @@ public static class DemoScenario
 
         const uint VnetA = 0xAA01;
         const uint VnetB = 0xBB02;
-
-        byte[] sharedKey = Enumerable.Range(0, 32)
-            .Select(i => (byte)(0xAD ^ i ^ 0x5A))
-            .ToArray();
-
-        // Create 4 nodes
-        var optSA = new AdaptXNodeOptions { NodeId = 0, BindPort = 43000, CryptoKey = sharedKey, LanDiscoveryEnabled = true };
-        var optCA = new AdaptXNodeOptions { NodeId = 0, BindPort = 43001, CryptoKey = sharedKey, LanDiscoveryEnabled = true };
-        var optSB = new AdaptXNodeOptions { NodeId = 0, BindPort = 43002, CryptoKey = sharedKey, LanDiscoveryEnabled = true };
-        var optCB = new AdaptXNodeOptions { NodeId = 0, BindPort = 43003, CryptoKey = sharedKey, LanDiscoveryEnabled = true };
+// Create 4 nodes
+        var optSA = new AdaptXNodeOptions { NodeId = 0, BindPort = 43000, LanDiscoveryEnabled = true };
+        var optCA = new AdaptXNodeOptions { NodeId = 0, BindPort = 43001, LanDiscoveryEnabled = true };
+        var optSB = new AdaptXNodeOptions { NodeId = 0, BindPort = 43002, LanDiscoveryEnabled = true };
+        var optCB = new AdaptXNodeOptions { NodeId = 0, BindPort = 43003, LanDiscoveryEnabled = true };
 
         await using var serverA = new DemoNode(optSA, "SRV-A");
         await using var clientA = new DemoNode(optCA, "CLI-A");
@@ -991,12 +968,7 @@ public static class DemoScenario
         const uint VnetB = 0xDD02;
         const int NodesPerVnet = 10;
         const int TotalNodes = NodesPerVnet * 2;
-
-        byte[] sharedKey = Enumerable.Range(0, 32)
-            .Select(i => (byte)(0xAD ^ i ^ 0x5A))
-            .ToArray();
-
-        // Create 20 nodes
+// Create 20 nodes
         var nodes = new DemoNode[TotalNodes];
         for (int i = 0; i < TotalNodes; i++)
         {
@@ -1004,8 +976,7 @@ public static class DemoScenario
             {
                 NodeId = 0,
                 BindPort = 44000 + i,
-                CryptoKey = sharedKey,
-                LanDiscoveryEnabled = true,
+                    LanDiscoveryEnabled = true,
             };
             string tag = i < NodesPerVnet ? $"A-{i:D2}" : $"B-{i - NodesPerVnet:D2}";
             nodes[i] = new DemoNode(opt, tag);

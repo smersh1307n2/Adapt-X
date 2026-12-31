@@ -92,11 +92,17 @@ bool adaptx_mqtt_start(uint64_t node_id, const char *swarm_id,
                        const char *primary_uri, const char *fallback_uri,
                        QueueHandle_t peer_queue, QueueHandle_t punch_queue);
 
-/* Sets the STUN candidate endpoint; slot publication waits for external verification. */
+/* Sets the STUN candidate endpoint. It is first published as a provisional
+ * bootstrap candidate so a cold-start swarm can discover/probe its first node.
+ * Peers must verify candidates with the normal UDP PING/PONG path. */
 void adaptx_mqtt_update_endpoint(const uint8_t *ep4, uint8_t ep4_len);
 
-/* Call only after a valid external UDP PING reaches the candidate endpoint. */
-void adaptx_mqtt_mark_endpoint_verified(void);
+/* Confirms our endpoint only when a structurally valid PING comes from the
+ * exact peer endpoint/node ID that this node recently asked to probe. */
+void adaptx_mqtt_mark_endpoint_verified(const uint8_t *peer_ep4,
+                                        uint8_t peer_ep4_len,
+                                        uint64_t peer_node_id,
+                                        uint32_t now_ms);
 
 /* Periodic maintenance: retained sync delay, slot publish/refresh, broker failover. */
 void adaptx_mqtt_step(uint32_t now_ms);

@@ -47,6 +47,18 @@ Adapt-X — распределённая сеть узлов с собствен
 
 Исторические документы [ADAPT-X-v7.0.md](ADAPT-X-v7.0.md) и [ADAPT-X-v8.0.md](ADAPT-X-v8.0.md) сохранены как материалы разработки. Они не являются нормативной спецификацией текущего кода.
 
+## Пользовательские сообщения
+
+Пользовательские данные передаются как APP-сообщения поверх маршрутизируемого UDP-трафика. MQTT/bootstrap используется только для обнаружения узлов и не переносит содержимое сообщений.
+
+- Desktop Demo: **sendnode [NodeID-hex] [text]** отправляет сообщение по стабильному 64-битному NodeID.
+- ESP32 UART-консоль (115200 baud): **msg [NodeID-hex] [text]** ставит сообщение в очередь **adaptx_app_send()**.
+- На desktop входящие данные доступны через событие **AdaptXNode.MessageReceived**; в ESP32 — через weak-hook **adaptx_app_on_message()**.
+- Общий межплатформенный лимит пользовательского payload сейчас **392 байта** (UTF-8 считается в байтах, не в символах). Большие сообщения должны быть разбиты приложением на части.
+- Ответ **queued** означает только, что локальный узел принял пакет в очередь/маршрут. Это не end-to-end receipt; подтверждение получения приложением пока не предоставляется.
+
+Если включён E2E PSK, APP payload проходит через существующий криптографический envelope. Для реальной проверки доставки нужны одинаковые ключи на обоих узлах.
+
 ## Память и размер прошивки ESP32
 
 Первичные статические замеры и методика runtime-измерений вынесены в [ESP32-MEMORY-FOOTPRINT.md](ESP32-MEMORY-FOOTPRINT.md). Динамические показатели heap и фактический запас стека необходимо подтвердить на физической ESP32.
@@ -82,3 +94,10 @@ Wire-протокол и внутренние структуры находят�
 AGPL разрешает коммерческое использование в рамках её условий; коммерческая лицензия предназначена для тех, кому требуется альтернативный набор договорных условий или исключение из copyleft-обязательств. Наличие коммерческой лицензии не отменяет права пользователей на уже полученные копии, лицензированные по AGPL.
 
 См. [LICENSE](LICENSE), [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md) и [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md). Коммерческие условия согласуются отдельно с правообладателем.
+
+
+## Peer transport security (Noise IK)
+
+Direct UDP peers establish per-neighbor sessions with Noise_IK_25519_ChaChaPoly_SHA256 (X25519 + ChaCha20-Poly1305 + SHA-256). HELLO carries a per-process nonce so restarted peers rekey without handshake loops. Application and routed packets use directional session keys and replay protection. ESP32 static identity is stored in NVS; the .NET node keeps its own local identity.
+
+MQTT bootstrap, STUN and hole-punching remain discovery/rendezvous only. The old network-wide PSK/CryptoKey path is removed; there is no PSK fallback. Membership credentials and owner authorization are intentionally deferred for the current closed-network deployment.

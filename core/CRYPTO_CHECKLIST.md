@@ -1,39 +1,21 @@
-<!--
-SPDX-License-Identifier: AGPL-3.0-or-later
-SPDX-FileCopyrightText: Copyright (c) 2026 Smersh
--->
+# Noise IK integration checklist
 
-# ADAPT-X Crypto Verification Checklist
+- [x] Persistent X25519 static identity on ESP32 (NVS).
+- [x] Persistent X25519 static identity for the .NET node.
+- [x] Noise IK M1/M2 handshake using Noise_IK_25519_ChaChaPoly_SHA256.
+- [x] Independent directional transport keys.
+- [x] RFC 8439 ChaCha20-Poly1305 AEAD for Noise handshake payloads.
+- [x] Encrypted UDP data frames and replay-window validation.
+- [x] Per-neighbor sessions in ESP32 and .NET.
+- [x] Per-process HELLO nonce detects peer restarts and rekeys only when the remote process nonce changes.
+- [x] Remove the network-wide PSK/CryptoKey path; no fallback remains.
+- [x] Keep MQTT bootstrap, STUN and hole punching as discovery only.
+- [x] Build and flash real ESP32 Xtensa firmware.
+- [x] Verify Noise IK establishment on ESP32 and .NET Demo.
+- [x] Verify application data C# -> ESP32 and ESP32 -> C# on the real UDP path.
+- [ ] Repeat hardware verification on ESP32-C3 when its Wi-Fi is available.
+- [ ] Rebuild the .NET source projects after the local NuGet restore environment issue is corrected.
 
-## Implemented
+## Deliberately deferred
 
-- [x] IETF ChaCha20 state layout: 32-bit block counter + full 96-bit nonce.
-- [x] RFC 8439 Poly1305 arithmetic (26-bit limbs).
-- [x] AEAD tag over ciphertext, pad16, AAD length 0, ciphertext length.
-- [x] Pure-C fallback verifies tag before decrypting.
-- [x] ESP32 mbedTLS callback uses ChaCha20-Poly1305 AEAD.
-- [x] Wire format carries ciphertext, 12-byte nonce, and 16-byte tag.
-- [x] Per-peer key derivation binds both full HoloIDs and uses a shared
-      high-entropy 32-byte network PSK.
-- [x] APP and socket ROUTE payloads use the E2E envelope.
-- [x] Intermediate nodes forward the envelope without decrypting.
-- [x] Clear APP downgrade is rejected when crypto is enabled.
-- [x] ROUTE_ACK is sent only after successful authentication.
-- [x] Crypto refuses to enable until a tx counter is explicitly restored.
-- [x] Counter wrap at UINT64_MAX is rejected.
-
-## Still required before claiming production-complete E2E security
-
-- [ ] Integrate durable counter-range reservation with ESP32 NVS and the
-      Desktop/WASM host; persist the next range before using the current one.
-- [ ] Add a per-peer sliding replay window and reject duplicate/old counters.
-- [ ] Run RFC 8439 ChaCha20 and AEAD test vectors against compiled C code.
-- [ ] Run two-node encrypted ROUTE round-trip and tamper tests on Desktop/WASM.
-- [ ] Run the same tests on real ESP32 and ESP32-C3 hardware.
-- [ ] Confirm application provisioning supplies the same PSK to both endpoints.
-
-## Security scope
-
-VNET and routing/control messages are intentionally not E2E-encrypted because
-intermediate nodes must inspect and process them. The E2E envelope protects APP
-and socket data only. Do not describe the entire mesh control plane as encrypted.
+Owner-issued membership credentials, signatures, revocation and authorization are not part of this transport integration. No global PSK or shared network secret is used.

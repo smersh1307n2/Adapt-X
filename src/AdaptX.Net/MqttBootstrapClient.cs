@@ -57,7 +57,7 @@ internal sealed class MqttBootstrapClient : IAsyncDisposable
     {
         _brokers = brokers.Count > 0
             ? brokers.ToArray()
-            : ["broker.hivemq.com:8883", "broker.emqx.io:8883"];
+            : ["broker.emqx.io:8883", "broker.hivemq.com:8883"];
         _useTls = useTls;
         _swarmId = swarmId;
         _nodeIdHex = nodeId.ToString("X16", CultureInfo.InvariantCulture);

@@ -133,7 +133,6 @@ struct adaptx_node {
     adaptx_relay_table_t        relay;
 
     /* ChaCha20 E2E crypto */
-    adaptx_crypto_state_t       crypto;
 
     /* NodeID → HoloID resolve cache (v8.1) */
     adaptx_node_map_entry_t     node_map[ADAPTX_NODE_MAP_SIZE];
@@ -1919,102 +1918,6 @@ static int vnet_needs_recovery(const adaptx_node_t* node,
 /* End-to-end envelope for application APP packets only. Routing/VNET control
  * payloads remain visible to intermediate nodes and are never encrypted here.
  * Wire format: "AXE1" || sender_holo(hi,lo; BE) || ChaCha20-Poly1305 payload. */
-#define ADAPTX_CRYPTO_ENVELOPE_HEADER 20u
-#define ADAPTX_CRYPTO_ENVELOPE_OVERHEAD 48u
-
-static const uint8_t adaptx_crypto_envelope_magic[4] = { 'A', 'X', 'E', '1' };
-
-static void adaptx_crypto_store_u64_be(uint8_t* p, uint64_t v) {
-    for (uint8_t i = 0; i < 8; i++) p[i] = (uint8_t)(v >> (56u - 8u * i));
-}
-
-static uint64_t adaptx_crypto_load_u64_be(const uint8_t* p) {
-    uint64_t v = 0;
-    for (uint8_t i = 0; i < 8; i++) v = (v << 8) | p[i];
-    return v;
-}
-
-static void adaptx_crypto_store_holo(uint8_t* p, adaptx_holo_t h) {
-    adaptx_crypto_store_u64_be(p, h.hi);
-    adaptx_crypto_store_u64_be(p + 8, h.lo);
-}
-
-static adaptx_holo_t adaptx_crypto_load_holo(const uint8_t* p) {
-    adaptx_holo_t h;
-    h.hi = adaptx_crypto_load_u64_be(p);
-    h.lo = adaptx_crypto_load_u64_be(p + 8);
-    return h;
-}
-
-static bool adaptx_crypto_is_envelope(const uint8_t* p, uint16_t len) {
-    return p && len >= sizeof(adaptx_crypto_envelope_magic) &&
-           memcmp(p, adaptx_crypto_envelope_magic,
-                  sizeof(adaptx_crypto_envelope_magic)) == 0;
-}
-
-static int32_t adaptx_crypto_wrap_route_payload(adaptx_node_t* node,
-                                                 adaptx_holo_t dst_holo,
-                                                 const uint8_t* payload,
-                                                 uint16_t payload_len,
-                                                 uint8_t* out,
-                                                 uint16_t out_max) {
-    if (!node || (!payload && payload_len) || !out) return -1;
-    if (payload_len > out_max) return -1;
-
-    if (!node->crypto.enabled || payload_len == 0 ||
-        payload[0] != ADAPTX_MSG_APP) {
-        if (payload_len) memcpy(out, payload, payload_len);
-        return (int32_t)payload_len;
-    }
-
-    if ((uint32_t)payload_len + ADAPTX_CRYPTO_ENVELOPE_OVERHEAD > out_max)
-        return -1;
-
-    memcpy(out, adaptx_crypto_envelope_magic,
-           sizeof(adaptx_crypto_envelope_magic));
-    adaptx_crypto_store_holo(out + 4, node->holo_id);
-    memcpy(out + ADAPTX_CRYPTO_ENVELOPE_HEADER, payload, payload_len);
-
-    int32_t encrypted_len = adaptx_crypto_encrypt(
-        node, dst_holo, out + ADAPTX_CRYPTO_ENVELOPE_HEADER,
-        payload_len, (uint16_t)(out_max - ADAPTX_CRYPTO_ENVELOPE_HEADER));
-    if (encrypted_len != (int32_t)(payload_len + 28u)) return -1;
-
-    return (int32_t)(ADAPTX_CRYPTO_ENVELOPE_HEADER + encrypted_len);
-}
-
-static int32_t adaptx_crypto_unwrap_route_payload(adaptx_node_t* node,
-                                                   uint8_t* payload,
-                                                   uint16_t* payload_len) {
-    if (!node || !payload || !payload_len) return -1;
-
-    if (!adaptx_crypto_is_envelope(payload, *payload_len)) {
-        if (node->crypto.enabled && *payload_len &&
-            payload[0] == ADAPTX_MSG_APP) return -1;
-        if (node->crypto.enabled &&
-            *payload_len >= ADAPTX_SOCK_HEADER_SIZE &&
-            payload[0] >= ADAPTX_SOCK_MSG_SYN &&
-            payload[0] <= ADAPTX_SOCK_MSG_RST) return -1;
-        return 0;
-    }
-
-    if (!node->crypto.enabled ||
-        *payload_len < ADAPTX_CRYPTO_ENVELOPE_HEADER + 28u) return -1;
-
-    adaptx_holo_t sender_holo = adaptx_crypto_load_holo(payload + 4);
-    uint16_t encrypted_len =
-        (uint16_t)(*payload_len - ADAPTX_CRYPTO_ENVELOPE_HEADER);
-    int32_t plain_len = adaptx_crypto_decrypt(
-        node, sender_holo, payload + ADAPTX_CRYPTO_ENVELOPE_HEADER,
-        encrypted_len);
-    if (plain_len < 0 || plain_len > ADAPTX_MAX_PACKET) return -1;
-
-    memmove(payload, payload + ADAPTX_CRYPTO_ENVELOPE_HEADER,
-            (size_t)plain_len);
-    *payload_len = (uint16_t)plain_len;
-    return 1;
-}
-
 static void handle_route(adaptx_node_t* node, const uint8_t* data, uint16_t len,
                           const uint8_t* from_addr, uint8_t addr_len, uint32_t now_ms) {
     adaptx_packet_header_t hdr;
@@ -2024,6 +1927,7 @@ static void handle_route(adaptx_node_t* node, const uint8_t* data, uint16_t len,
     const uint8_t* payload;
     uint16_t payload_len;
     if (adaptx_wire_read_route(data, len, &final_dst_holo, &payload, &payload_len) < 0) return;
+
 
     /* NODE_ID routing correction (v8.1):
      * If ADAPTX_PKT_FLAG_NODE_ID is set, first 8B of payload = dst_node_id (LE).
@@ -2061,15 +1965,6 @@ static void handle_route(adaptx_node_t* node, const uint8_t* data, uint16_t len,
 
     /* Is this packet for us? Exact match on HoloID. */
     if (for_us) {
-        /* Authenticate/decrypt APP envelopes before acknowledging or dispatching.
-         * A failed tag is dropped and never reaches the application inbox. */
-        int32_t crypto_rc = adaptx_crypto_unwrap_route_payload(
-            node, (uint8_t*)payload, &payload_len);
-        if (crypto_rc < 0) {
-            node->stats.routes_failed++;
-            return;
-        }
-
         /* Send ROUTE_ACK only after required E2E authentication succeeds. */
         uint8_t ack[ADAPTX_MAX_PACKET];
         int32_t ack_len = adaptx_wire_write_route_ack(ack, sizeof(ack),
@@ -3888,12 +3783,6 @@ bool adaptx_send(adaptx_node_t* node,
     if (node->state < ADAPTX_STATE_ONLINE && node->neighbors.count == 0) return false;
     if (payload_len > ADAPTX_MAX_PACKET - 20) return false; /* header + route header */
 
-    uint8_t route_payload_buf[ADAPTX_MAX_PACKET];
-    int32_t route_payload_len = adaptx_crypto_wrap_route_payload(
-        node, dest_holo, payload, payload_len,
-        route_payload_buf, (uint16_t)sizeof(route_payload_buf));
-    if (route_payload_len < 0) return false;
-
     /* Build ROUTE packet */
     uint8_t buf[ADAPTX_MAX_PACKET];
 
@@ -3901,7 +3790,7 @@ bool adaptx_send(adaptx_node_t* node,
                         truncate_id(node->node_id),
                         adaptx_holo_truncate32(dest_holo),
                         ADAPTX_MAX_TTL, 0,
-                        dest_holo, route_payload_buf, (uint16_t)route_payload_len);
+                        dest_holo, payload, payload_len);
     if (pkt_len < 0) return false;
 
     /* v11/v12: Dual-stack fast-path check in 8-slot Direct Shortcut Cache (1-hop) */
@@ -4022,15 +3911,9 @@ int32_t adaptx_send_by_node_id(adaptx_node_t* node,
         dst_holo = cached_holo;
     }
 
-    /* Step 3: keep the NodeID prefix clear for intermediate routing and
-     * encrypt the APP packet itself when E2E crypto is enabled. */
-    uint8_t wrapped_payload[ADAPTX_MAX_PACKET];
-    int32_t wrapped_len = adaptx_crypto_wrap_route_payload(
-        node, dst_holo, payload, payload_len,
-        wrapped_payload, (uint16_t)sizeof(wrapped_payload));
-    if (wrapped_len < 0) return 0;
-
-    uint16_t total_payload_len = (uint16_t)(8 + wrapped_len);
+    /* Step 3: keep the NodeID prefix clear for intermediate routing.
+     * Direct-neighbor UDP transport applies Noise IK before socket transmission. */
+    uint16_t total_payload_len = (uint16_t)(8 + payload_len);
     if (total_payload_len > ADAPTX_MAX_PACKET - ADAPTX_HEADER_SIZE - 16) return 0;
 
     /* Build combined payload: node_id_prefix(8B LE) + wrapped payload */
@@ -4043,8 +3926,8 @@ int32_t adaptx_send_by_node_id(adaptx_node_t* node,
     combined_buf[5] = (uint8_t)(dst_node_id_lo >> 40);
     combined_buf[6] = (uint8_t)(dst_node_id_lo >> 48);
     combined_buf[7] = (uint8_t)(dst_node_id_lo >> 56);
-    for (uint16_t i = 0; i < (uint16_t)wrapped_len; i++)
-        combined_buf[8 + i] = wrapped_payload[i];
+    for (uint16_t i = 0; i < payload_len; i++)
+        combined_buf[8 + i] = payload[i];
 
     /* Step 4: build ROUTE packet + reuse standard routing (same as adaptx_send). */
     uint8_t pkt_buf[ADAPTX_MAX_PACKET];
@@ -4058,6 +3941,20 @@ int32_t adaptx_send_by_node_id(adaptx_node_t* node,
 
     /* Patch NODE_ID flag into header byte 1 (flags field) */
     pkt_buf[1] |= ADAPTX_PKT_FLAG_NODE_ID;
+
+    /* Prefer an exact NodeID neighbor before geometric routing. This avoids
+     * sending an already-known direct peer's APP packet through a different
+     * neighbor (and therefore through a different per-hop Noise session). */
+    for (uint8_t ni = 0; ni < node->neighbors.count; ni++) {
+        if (node->nb_addr_lens[ni] == 0 ||
+            node->neighbors.entries[ni].node_id_lo != dst_node_id_lo)
+            continue;
+        if (outbox_push_prio(node, node->nb_addrs[ni], node->nb_addr_lens[ni],
+                             pkt_buf, (uint16_t)pkt_len))
+            return 1;
+        node->stats.routes_failed++;
+        return 0;
+    }
 
     /* Find next hop using same logic as adaptx_send */
     uint32_t target_ring = (node->neighbors.ring_mode == 1 && dst_node_id_lo != 0)
@@ -4923,8 +4820,9 @@ int32_t adaptx_node_restore_rejoin(adaptx_node_t* node,
  * ═══════════════════════════════════════════ */
 #include "adapt_x_punch.c"
 #include "adapt_x_relay.c"
-#include "adapt_x_crypto.c"
 #include "adapt_x_x25519.c"
+#include "adapt_x_aead.c"
+#include "adapt_x_noise.c"
 #include "adapt_x_node_bootstrap.c"
 #include "adapt_x_socket.c"
 
@@ -4982,28 +4880,46 @@ uint32_t adaptx_node_get_dedup_drops(const adaptx_node_t* node) {
 int32_t adaptx_node_x25519_init(adaptx_node_t* node) {
     if (!node) return -1;
     if (!node->platform.random_bytes) return -2; /* require real CSPRNG */
-    if (node->platform.random_bytes(node->x25519_priv, 32, node->platform.ctx) != 32) return -1;
-    if (adaptx_x25519_public(node->x25519_pub, node->x25519_priv) != 0) return -1;
+    uint8_t loaded = 0;
+    if (node->platform.identity_load) {
+        int32_t rc = node->platform.identity_load(node->x25519_priv, node->platform.ctx);
+        if (rc == 32) loaded = 1;
+        else if (rc != 0) return -3; /* storage failure: fail closed */
+    }
+    if (!loaded) {
+        if (node->platform.random_bytes(node->x25519_priv, 32, node->platform.ctx) != 32) return -1;
+    }
+    if (adaptx_x25519_public(node->x25519_pub, node->x25519_priv) != 0) {
+        memset(node->x25519_priv, 0, sizeof(node->x25519_priv));
+        return -1;
+    }
+    if (!loaded && node->platform.identity_store) {
+        if (node->platform.identity_store(node->x25519_priv, node->platform.ctx) != 0) {
+            memset(node->x25519_priv, 0, sizeof(node->x25519_priv));
+            memset(node->x25519_pub, 0, sizeof(node->x25519_pub));
+            return -4; /* do not run with an identity that won't survive reboot */
+        }
+    }
     node->x25519_ready = 1;
+    return 0;
+}
+
+int32_t adaptx_node_x25519_set_identity(adaptx_node_t* node, const uint8_t private_key[32]) {
+    if (!node || !private_key) return -1;
+    uint8_t public_key[32];
+    if (adaptx_x25519_public(public_key, private_key) != 0) return -2;
+    memset(node->x25519_priv, 0, sizeof(node->x25519_priv));
+    memset(node->x25519_pub, 0, sizeof(node->x25519_pub));
+    memcpy(node->x25519_priv, private_key, 32);
+    memcpy(node->x25519_pub, public_key, 32);
+    node->x25519_ready = 1;
+    memset(public_key, 0, sizeof(public_key));
     return 0;
 }
 
 int32_t adaptx_node_x25519_get_pubkey(const adaptx_node_t* node, uint8_t out_pub[32]) {
     if (!node || !out_pub || !node->x25519_ready) return -1;
     memcpy(out_pub, node->x25519_pub, 32);
-    return 0;
-}
-
-int32_t adaptx_node_x25519_derive_session(adaptx_node_t* node,
-                                          const uint8_t peer_pub[32],
-                                          uint8_t out_session_key[32]) {
-    if (!node || !peer_pub || !out_session_key || !node->x25519_ready) return -1;
-    uint8_t shared[32];
-    if (adaptx_x25519_shared(shared, node->x25519_priv, peer_pub) != 0) return -1;
-    static const uint8_t label[12] = { 'A','X','2','5','5','1','9','S','E','S','S','1' };
-    adaptx_x25519_kdf(out_session_key, shared, label);
-    volatile uint8_t* vp = (volatile uint8_t*)shared;
-    for (int i = 0; i < 32; i++) vp[i] = 0;
     return 0;
 }
 

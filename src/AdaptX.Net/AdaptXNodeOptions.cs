@@ -19,7 +19,6 @@ public sealed class AdaptXNodeOptions
     public string StunServerHost { get; init; } = "141.147.40.125";
     public int StunServerPort { get; init; } = 3478;
     public TimeSpan TickInterval { get; init; } = TimeSpan.FromMilliseconds(50);
-    public byte[]? CryptoKey { get; init; }
     public List<IPEndPoint> Seeds { get; } = new();
 
     // Transport: Udp (default) or Http (for CGNAT / web hosting)
@@ -63,7 +62,7 @@ public sealed class AdaptXNodeOptions
     public string? SeedDomain { get; init; } = null;
     public int SeedPort { get; init; } = 9000;
 
-    public string MqttSwarmId { get; init; } = "adaptx-mqtt-local-csharp-test-v1";
+    public string MqttSwarmId { get; init; } = "adaptx-public-v1";
     public bool MqttAdvertiseLocalEndpoint { get; init; } = false;
 
     // MQTT bootstrap (broker-backed rendezvous with 30 retained slots,

@@ -1,56 +1,33 @@
-<!--
-SPDX-License-Identifier: AGPL-3.0-or-later
-SPDX-FileCopyrightText: Copyright (c) 2026 Smersh
--->
+# AdaptX transport security
 
-# ADAPT-X E2E Crypto — current contract
+## Active protocol
 
-The core implements IETF ChaCha20 (RFC 8439) and Poly1305 AEAD with empty AAD.
-The wire payload is ciphertext, followed by a 12-byte nonce and a 16-byte tag.
+AdaptX peer UDP traffic uses Noise IK with the Noise_IK_25519_ChaChaPoly_SHA256 suite.
 
-The pure-C path authenticates ciphertext using the RFC 8439 AEAD layout:
-ciphertext, pad16, 64-bit AAD length = 0, and 64-bit ciphertext length. It
-checks the tag before decrypting. ESP32 mbedTLS uses the same AEAD format.
+- X25519 static identities identify the two endpoints during the IK handshake.
+- The ESP32 static private key is persisted in NVS; the desktop identity is persisted locally by the .NET node.
+- The IK handshake derives separate initiator-to-responder and responder-to-initiator transport keys.
+- Transport frames use ChaCha20-Poly1305 with a monotonically increasing 64-bit Noise nonce and authenticated sequence metadata.
+- A 64-packet replay window rejects duplicates and stale packets.
+- HELLO carries a per-process random nonce. A changed remote nonce resets stale directional keys and replay state, allowing peer process restarts without rekey loops.
+- Each direct UDP neighbor has its own session. A routed packet is decrypted at one hop and encrypted for the next hop.
 
-## E2E ROUTE integration
+## Bootstrap boundary
 
-- adaptx_send and adaptx_send_by_node_id encrypt APP wire packets when crypto
-  is enabled.
-- Socket frames are wrapped in APP packets and use the same E2E path.
-- The envelope carries the sender's full 128-bit HoloID and encrypted payload.
-- Intermediate nodes route the envelope unchanged; only the final destination
-  decrypts it.
-- VNET and routing/control messages remain clear for intermediate processing.
-- When crypto is enabled, a clear APP packet is rejected (no silent downgrade).
-- ROUTE_ACK is sent only after successful authentication.
+MQTT bootstrap, seed discovery, STUN and UDP hole-punching remain discovery/rendezvous mechanisms. They do not carry shared secrets and are not encrypted by Noise. Noise starts between discovered UDP peers.
 
-## Provisioning and nonce safety
+## Removed legacy design
 
-All communicating nodes must share the same high-entropy 32-byte network PSK.
-A per-peer key is derived symmetrically from the ordered pair of full endpoint
-HoloIDs using domain-separated keyed ChaCha20 PRF rounds.
+The network-wide PSK/CryptoKey path has been removed from the active core and public .NET options. There is no PSK fallback, no global node key, and no plaintext fallback for APP/ROUTE packets after a Noise session is established.
 
-Before enabling crypto, the application MUST call
-adaptx_crypto_set_tx_counter(node, reserved_start). The value must come from a
-durably reserved counter range. For example, reserve and commit the next range
-in NVS before using any counter in the current range. The core fails closed if
-the counter has not been explicitly restored and refuses to wrap at UINT64_MAX.
-The caller must reserve a new range before exhausting the current one.
-adaptx_crypto_get_tx_counter returns the next counter for monitoring; saving
-only after use is not crash-safe.
+## Current scope
 
-## Known limitation
+This is transport confidentiality and integrity between directly connected peers. Membership credentials, owner signatures, revocation and authorization policy are intentionally deferred; they are not prerequisites for the current closed-network exchange.
 
-The receive counter is a success statistic, not a per-peer replay window.
-Authentication prevents forgery/tampering but does not yet reject a previously
-captured valid ciphertext replayed to the same destination. Do not describe
-the implementation as replay-proof until that window is implemented.
+## Verification
 
-## Tests still required
-
-- RFC 8439 Poly1305, ChaCha20 block, and AEAD test vectors.
-- Round-trip between two nodes with the same PSK and opposite HoloIDs.
-- Tamper ciphertext, transmitted nonce, and tag; all must fail.
-- Reboot with a new reserved counter range; verify nonce uniqueness.
-- Route through an intermediate node; verify opaque forwarding and destination
-  decryption.
+- Cacophony Noise IK handshake vectors pass against the C implementation.
+- Directional keys and transport AEAD are exercised by the Noise tests.
+- Real ESP32 (Xtensa, COM10) and .NET Demo completed Noise IK in both directions.
+- Application exchange verified both ways: C# to ESP32 and ESP32 to C#, 29-byte payloads; the C# Demo received the ESP32 message.
+- ESP32 firmware build and flash completed successfully. The app partition has approximately 1% free space, so further additions must be size-conscious.

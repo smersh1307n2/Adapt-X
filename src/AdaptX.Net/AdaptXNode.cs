@@ -25,7 +25,6 @@ namespace AdaptX.Net;
 ///     BindPort = 40000,
 ///     StunServerHost = "141.147.40.125",
 ///     StunServerPort = 3478,
-///     CryptoKey = Enumerable.Range(0, 32).Select(i => (byte)(0xAB ^ i)).ToArray()
 /// });
 ///
 /// node.PublicAddressChanged += ep => Console.WriteLine($"Public: {ep}");
@@ -55,7 +54,7 @@ namespace AdaptX.Net;
 /// node.JoinVnet(0xABCD);
 /// </code>
 /// </summary>
-public sealed class AdaptXNode : IAsyncDisposable
+public sealed partial class AdaptXNode : IAsyncDisposable
 {
     private readonly WasmCore _core;
     private readonly object _coreLock = new();
@@ -108,7 +107,6 @@ public sealed class AdaptXNode : IAsyncDisposable
     private IPEndPoint? _localEndpoint;
     private DateTime _lastLanBeacon = DateTime.MinValue.AddSeconds(1); // send first beacon immediately
     private DateTime _lastBootstrapMaintenance = DateTime.MinValue;
-    private readonly bool _cryptoEnabled;
     // Thread-safe seed deduplication (HashSet for O(1) lookup vs List.Any O(n))
     private readonly HashSet<string> _knownSeeds = new();
     // MQTT peers are staged and probed before the core sees them as neighbors.
@@ -172,6 +170,8 @@ public sealed class AdaptXNode : IAsyncDisposable
     public string NodeIdString => $"{_nodeId:X16}";
     /// <summary>WASM profile total outbox size (ctrl + data combined).</summary>
     public int OutboxSize => _outboxSize;
+    /// <summary>Maximum interoperable application payload size (includes APP/ROUTE/NodeID/crypto overhead).</summary>
+    public int MaxApplicationPayloadBytes => Math.Max(0, _maxPacket - 120);
     /// <summary>WASM profile data outbox size (large slots for ROUTE/VNET/APP packets).</summary>
     public int DataOutboxSize => _dataOutboxSize;
 
@@ -193,6 +193,46 @@ public sealed class AdaptXNode : IAsyncDisposable
         lock (_coreLock)
         {
             return _core.NodeReadStats(_nodePtr);
+        }
+    }
+
+    private static byte[] LoadOrCreateNoiseIdentity(ulong nodeId)
+    {
+        string directory = System.IO.Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "AdaptX", "identity");
+        string path = System.IO.Path.Combine(directory, $"{nodeId:X16}.x25519");
+        try
+        {
+            byte[] existing = System.IO.File.ReadAllBytes(path);
+            if (existing.Length == 32) return existing;
+        }
+        catch (System.IO.FileNotFoundException) { }
+        catch (System.IO.DirectoryNotFoundException) { }
+
+        byte[] created = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
+        System.IO.Directory.CreateDirectory(directory);
+        string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            System.IO.File.WriteAllBytes(temporary, created);
+            try { System.IO.File.Move(temporary, path, overwrite: false); }
+            catch (System.IO.IOException)
+            {
+                byte[] winner = System.IO.File.ReadAllBytes(path);
+                if (winner.Length == 32)
+                {
+                    System.Security.Cryptography.CryptographicOperations.ZeroMemory(created);
+                    return winner;
+                }
+                throw;
+            }
+            return created;
+        }
+        finally
+        {
+            try { if (System.IO.File.Exists(temporary)) System.IO.File.Delete(temporary); }
+            catch { }
         }
     }
 
@@ -238,31 +278,28 @@ public sealed class AdaptXNode : IAsyncDisposable
         _outgoingDataLenOffset  = _addrSize + _maxPacket; // data_len offset within outgoing slot
         _nodeMapGetAllOffset    = _miscOffset + 136;  // ADAPTX_MISC_NODE_MAP_OFF=136
 
-        if (options.CryptoKey is { Length: 32 })
+        // Stable local Noise IK static identity. The private key is persisted per
+        // NodeID and loaded into the common C core; ESP32 uses its NVS-backed
+        // platform identity callback instead.
+        int noiseIdentityPtr = _wireBuf + _miscOffset + 256;
+        byte[] noiseIdentity = LoadOrCreateNoiseIdentity(_nodeId);
+        _core.WriteBytes(noiseIdentityPtr, noiseIdentity);
+        int noisePublicPtr = noiseIdentityPtr + 32;
+        int noiseIdentityResult = _core.NodeX25519SetIdentity(_nodePtr, noiseIdentityPtr);
+        if (noiseIdentityResult == 0)
+            noiseIdentityResult = _core.X25519Public(noiseIdentityPtr, noisePublicPtr);
+        if (noiseIdentityResult == 0)
         {
-            int keyPtr = _wireBuf + _miscOffset + 256;
-            _core.WriteBytes(keyPtr, options.CryptoKey);
-
-            // Desktop/WASM nodes are ephemeral: use a random 63-bit starting
-            // counter to avoid nonce reuse across process restarts. Embedded
-            // targets must reserve a durable counter range in platform NVS.
-            Span<byte> counterSeed = stackalloc byte[sizeof(ulong)];
-            System.Security.Cryptography.RandomNumberGenerator.Fill(counterSeed);
-            ulong initialCounter = BitConverter.ToUInt64(counterSeed) & 0x7FFF_FFFF_FFFF_FFFFUL;
-            if (initialCounter == 0) initialCounter = 1;
-
-            int counterResult = _core.CryptoSetTxCounter(_nodePtr, initialCounter);
-            int enableResult = counterResult == 0
-                ? _core.CryptoEnable(_nodePtr, keyPtr, 32)
-                : -1;
-            if (counterResult != 0 || enableResult != 0)
-            {
-                _core.NodeDestroy(_nodePtr);
-                _core.Dispose();
-                throw new InvalidOperationException(
-                    $"Failed to initialize node encryption (counter={counterResult}, enable={enableResult}).");
-            }
-            _cryptoEnabled = true;
+            _noiseStaticPrivate = noiseIdentity.ToArray();
+            _noiseBootNonce = CreateNoiseBootNonce();
+            _noiseStaticPublic = _core.ReadBytes(noisePublicPtr, 32);
+        }
+        System.Security.Cryptography.CryptographicOperations.ZeroMemory(noiseIdentity);
+        if (noiseIdentityResult != 0)
+        {
+            _core.NodeDestroy(_nodePtr);
+            _core.Dispose();
+            throw new InvalidOperationException($"Failed to initialize Noise IK identity ({noiseIdentityResult}).");
         }
 
         foreach (var seed in options.Seeds)
@@ -821,12 +858,15 @@ public sealed class AdaptXNode : IAsyncDisposable
 
     public Task<bool> SendAsync((ulong lo, ulong hi) destHolo, byte[] payload, CancellationToken ct = default)
     {
-        if (payload == null || payload.Length == 0) return Task.FromResult(false);
+        if (payload == null || payload.Length == 0 ||
+            payload.Length > MaxApplicationPayloadBytes)
+            return Task.FromResult(false);
+        ct.ThrowIfCancellationRequested();
 
         int sendOk = 0;
         lock (_coreLock)
         {
-            int dataPtr = _wireBuf + _miscOffset;
+            int dataPtr = _wireBuf + _rxDataOffset;
             _core.WriteBytes(dataPtr, payload);
             int appBuf = _wireBuf + _miscOffset + 200;
             int appLen = _core.WireWriteApp(
@@ -851,13 +891,15 @@ public sealed class AdaptXNode : IAsyncDisposable
     public async Task<bool> SendToNodeAsync(ulong targetNodeId, byte[] payload,
                                              CancellationToken ct = default)
     {
-        if (targetNodeId == 0 || payload == null || payload.Length == 0)
+        if (targetNodeId == 0 || payload == null || payload.Length == 0 ||
+            payload.Length > MaxApplicationPayloadBytes)
             return false;
+        ct.ThrowIfCancellationRequested();
 
         int sendOk = 0;
         lock (_coreLock)
         {
-            int dataPtr = _wireBuf + _miscOffset;
+            int dataPtr = _wireBuf + _rxDataOffset;
             _core.WriteBytes(dataPtr, payload);
             int appBuf = _wireBuf + _miscOffset + 200;
             int appLen = _core.WireWriteApp(
@@ -1405,20 +1447,35 @@ public sealed class AdaptXNode : IAsyncDisposable
             try
             {
                 UdpReceiveResult result = await udp.ReceiveAsync(token).ConfigureAwait(false);
+                byte[] packet = result.Buffer;
                 // Consume private hairpin-probe replies here; never pass them into the AdaptX wire core.
-                if (TryCompleteHairpinProbe(result.Buffer))
+                if (TryCompleteHairpinProbe(packet))
                     continue;
-                if (!TryConfirmBootstrapCandidate(result.Buffer, result.RemoteEndPoint))
-                    RecordVerifiedPong(result.Buffer, result.RemoteEndPoint);
-                if (!IsStunPacket(result.Buffer) &&
+                if (TryHandleNoiseControlPacket(packet, result.RemoteEndPoint))
+                    continue;
+                if (IsNoiseDataFrame(packet))
+                {
+                    if (!TryDecryptNoisePacket(packet, result.RemoteEndPoint, out packet))
+                        continue;
+                }
+                else if (!IsStunPacket(packet))
+                {
+                    // A completed peer session never accepts plaintext data packets.
+                    if (IsNoiseSessionEstablished(result.RemoteEndPoint))
+                        continue;
+                    EnsureNoiseHello(result.RemoteEndPoint);
+                }
+                if (!TryConfirmBootstrapCandidate(packet, result.RemoteEndPoint))
+                    RecordVerifiedPong(packet, result.RemoteEndPoint);
+                if (!IsStunPacket(packet) &&
                     System.Threading.Interlocked.Increment(ref _udpRxDiagnosticCount) <= 64)
                 {
-                    byte type = result.Buffer.Length > 0 ? result.Buffer[0] : (byte)0;
-                    Console.WriteLine($"[UDP RX] from={result.RemoteEndPoint} bytes={result.Buffer.Length} type=0x{type:X2}");
+                    byte type = packet.Length > 0 ? packet[0] : (byte)0;
+                    Console.WriteLine($"[UDP RX] from={result.RemoteEndPoint} bytes={packet.Length} type=0x{type:X2}");
                 }
                 // Lock-free enqueue — RX loop never holds _coreLock, so Broadcast/Tick never starve
                 long deliverAt = Environment.TickCount64 + SimulatedLatencyMs;
-                _rxQueue.Enqueue((result.Buffer, EndPointToAddr(result.RemoteEndPoint), deliverAt));
+                _rxQueue.Enqueue((packet, EndPointToAddr(result.RemoteEndPoint), deliverAt));
             }
             catch (OperationCanceledException) { return; }
             catch { /* ignore packet errors */ }
@@ -1643,15 +1700,18 @@ public sealed class AdaptXNode : IAsyncDisposable
 
                 bool punchOpen = IsPunchOpen(ep);
                 bool isStun = IsStunPacket(data);
+                byte[] wireData = dataLen == data.Length ? data : data.AsSpan(0, dataLen).ToArray();
 
-                // Always send via UDP if socket available.
-                // STUN packets always go UDP. Regular packets go UDP always too
-                // (dual-send during probe phase, direct after punch open).
+                // Noise IK is hop-by-hop: relays decrypt before core routing and
+                // re-encrypt for the next direct neighbor.
                 if (_udp != null)
                 {
-                    _udp.Send(data, dataLen, ep);
+                    if (!isStun) EnsureNoiseHello(ep);
+                    if (!isStun && TryEncryptNoisePacket(data, dataLen, ep, out var encrypted))
+                        wireData = encrypted;
+                    _udp.Send(wireData, wireData.Length, ep);
                     if (logJoin)
-                        Console.WriteLine($"[UDP TX] JOIN to={ep} bytes={dataLen} punchOpen={punchOpen}");
+                        Console.WriteLine($"[UDP TX] JOIN to={ep} bytes={wireData.Length} punchOpen={punchOpen}");
                 }
                 else if (logJoin)
                 {
@@ -1727,28 +1787,7 @@ public sealed class AdaptXNode : IAsyncDisposable
                 continue; // don't deliver to user
             }
 
-            if (_cryptoEnabled && dataLen > 17 && data[0] == 0xE1)
-            {
-                // Read 128-bit sender HoloId (16 bytes, little-endian)
-                ulong senderHoloLo = ReadU64LE(data, 1);
-                ulong senderHoloHi = ReadU64LE(data, 9);
-                int cipherPtr = _wireBuf + _miscOffset;
-                _core.WriteBytes(cipherPtr, data.AsSpan(17).ToArray());
-                int decLen = _core.CryptoDecrypt(_nodePtr, senderHoloLo, senderHoloHi, cipherPtr, (ushort)(dataLen - 17));
-                if (decLen > 0)
-                {
-                    byte[] plain = _core.ReadBytes(cipherPtr, decLen);
-                    messages.Add(new AdaptXMessage(AddrToEndPoint(fromAddr), plain));
-                }
-                else
-                {
-                    // Silently discard: this node is an intermediate hop for an encrypted packet
-                    // addressed to another node (session key mismatch is expected in that case).
-                    // Uncomment the line below for diagnostics only:
-                    // Console.Error.WriteLine($"[DBG] Crypto decrypt skipped from {AddrToEndPoint(fromAddr)} | senderHolo={senderHoloHi:X16}{senderHoloLo:X16} | localHolo={HoloIdString} | len={dataLen}");
-                }
-                continue;
-            }
+
             messages.Add(new AdaptXMessage(AddrToEndPoint(fromAddr), data));
         }
 

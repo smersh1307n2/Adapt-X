@@ -412,29 +412,11 @@ typedef struct {
 } adaptx_relay_table_t;
 
 /* === ChaCha20 E2E encryption state ===
- * Key exchange: pre-shared or derived from HoloID XOR (lightweight, no PKI).
+ * Key exchange: per-neighbor Noise IK static X25519 identities; no shared network secret.
  * Each neighbor gets a symmetric session key (32 bytes).
  * Nonce is 12 bytes: 4B node_id + 8B packet counter.
  * Platform-independent: pure C, no external crypto libs.
  */
-#define ADAPTX_CRYPTO_KEY_SIZE   32
-#define ADAPTX_CRYPTO_NONCE_SIZE 12
-
-typedef struct {
-    uint8_t  session_key[ADAPTX_CRYPTO_KEY_SIZE];
-    uint64_t tx_counter;   /* Nonce counter (anti-replay) */
-    uint64_t rx_counter;
-    uint8_t  active;       /* 1 = session key established */
-} adaptx_crypto_session_t;
-
-/* Global crypto state for node */
-typedef struct {
-    uint8_t  enabled;          /* 0=off, 1=on */
-    uint8_t  tx_counter_ready; /* counter restored from durable storage */
-    uint8_t  node_key[ADAPTX_CRYPTO_KEY_SIZE]; /* shared network PSK */
-    uint64_t tx_counter;       /* next tx nonce counter */
-    uint64_t rx_counter;       /* successful decrypt count; not replay protection */
-} adaptx_crypto_state_t;
 
 /* Optional ICE (STUN/ICE) state, enabled on capable platforms */
 typedef struct {
@@ -624,11 +606,13 @@ typedef struct {
      */
     int32_t (*crypto_encrypt)(const uint8_t* key,
                               const uint8_t* nonce,
+                              const uint8_t* aad, uint16_t aad_len,
                               uint8_t* buf, uint16_t len, uint16_t buf_max,
                               void* ctx);
 
     int32_t (*crypto_decrypt)(const uint8_t* key,
                               const uint8_t* nonce,
+                              const uint8_t* aad, uint16_t aad_len,
                               uint8_t* buf, uint16_t len,
                               void* ctx);
 
@@ -647,6 +631,9 @@ typedef struct {
     /* v11: Platform CSPRNG for X25519 private keys & cookie_secret.
      * ESP32: esp_fill_random(); Desktop: getrandom()/OS CSPRNG. */
     int32_t (*random_bytes)(uint8_t* out, uint16_t len, void* ctx);
+    /* Persistent device identity: load returns 32, 0 if absent, negative on error. Store returns 0 on durable success. */
+    int32_t (*identity_load)(uint8_t private_key[32], void* ctx);
+    int32_t (*identity_store)(const uint8_t private_key[32], void* ctx);
 
     /* User context passed to every callback. */
     void* ctx;
@@ -939,20 +926,6 @@ int32_t adaptx_relay_send(adaptx_node_t* node, adaptx_holo_t peer_holo,
 ADAPTX_EXPORT("adaptx_relay_get_session")
 int32_t adaptx_relay_get_session(const adaptx_node_t* node, adaptx_holo_t peer_holo);
 
-/* --- ChaCha20 E2E Encryption --- */
-ADAPTX_EXPORT("adaptx_crypto_enable")
-int32_t adaptx_crypto_enable(adaptx_node_t* node, const uint8_t* key, uint8_t key_len);
-ADAPTX_EXPORT("adaptx_crypto_encrypt")
-int32_t adaptx_crypto_encrypt(adaptx_node_t* node, adaptx_holo_t peer_holo,
-                               uint8_t* buf, uint16_t len, uint16_t buf_max);
-ADAPTX_EXPORT("adaptx_crypto_decrypt")
-int32_t adaptx_crypto_decrypt(adaptx_node_t* node, adaptx_holo_t peer_holo,
-                               uint8_t* buf, uint16_t len);
-ADAPTX_EXPORT("adaptx_crypto_set_tx_counter")
-int32_t adaptx_crypto_set_tx_counter(adaptx_node_t* node, uint64_t counter);
-ADAPTX_EXPORT("adaptx_crypto_get_tx_counter")
-int32_t adaptx_crypto_get_tx_counter(const adaptx_node_t* node, uint64_t* out_counter);
-
 ADAPTX_EXPORT("adaptx_get_holo_id")
 adaptx_holo_t adaptx_get_holo_id(const adaptx_node_t* node);
 
@@ -1239,14 +1212,59 @@ void    adaptx_node_get_security_stats(const adaptx_node_t* node,
 int32_t adaptx_x25519_scalarmult(uint8_t out[32],
                                  const uint8_t scalar[32],
                                  const uint8_t point[32]);
+ADAPTX_EXPORT("adaptx_x25519_public")
 int32_t adaptx_x25519_public(uint8_t out_pub[32], const uint8_t priv[32]);
 int32_t adaptx_x25519_shared(uint8_t out_shared[32],
                              const uint8_t priv[32],
                              const uint8_t peer_pub[32]);
+/* Noise IK handshake state. The private fields are transient and must be
+ * wiped after a handshake completes or is abandoned. Session keys are copied
+ * out by the finish/respond APIs; they are not retained in this state. */
+typedef struct {
+    uint8_t  h[32];
+    uint8_t  ck[32];
+    uint8_t  key[32];
+    uint64_t nonce;
+    uint8_t  has_key;
+    uint8_t  role;
+    uint8_t  phase;
+    uint8_t  reserved;
+    uint8_t  local_static_priv[32];
+    uint8_t  local_ephemeral_priv[32];
+    uint8_t  remote_static_pub[32];
+} adaptx_noise_ik_state_t;
+
+ADAPTX_EXPORT("adaptx_noise_ik_initiator_start")
+int32_t adaptx_noise_ik_initiator_start(
+    adaptx_noise_ik_state_t* state,
+    const uint8_t local_static_priv[32], const uint8_t local_static_pub[32],
+    const uint8_t responder_static_pub[32], const uint8_t ephemeral_priv[32],
+    const uint8_t* payload, uint16_t payload_len,
+    uint8_t* message1, uint16_t message1_max);
+
+ADAPTX_EXPORT("adaptx_noise_ik_responder_respond")
+int32_t adaptx_noise_ik_responder_respond(
+    adaptx_noise_ik_state_t* state,
+    const uint8_t responder_static_priv[32], const uint8_t responder_static_pub[32],
+    const uint8_t ephemeral_priv[32],
+    const uint8_t* message1, uint16_t message1_len,
+    const uint8_t* payload, uint16_t payload_len,
+    uint8_t* message2, uint16_t message2_max,
+    uint8_t peer_static_pub[32],
+    uint8_t* peer_payload, uint16_t peer_payload_max, uint16_t* peer_payload_len,
+    uint8_t tx_key[32], uint8_t rx_key[32], uint8_t handshake_hash[32]);
+
+ADAPTX_EXPORT("adaptx_noise_ik_initiator_finish")
+int32_t adaptx_noise_ik_initiator_finish(
+    adaptx_noise_ik_state_t* state,
+    const uint8_t* message2, uint16_t message2_len,
+    uint8_t* peer_payload, uint16_t peer_payload_max, uint16_t* peer_payload_len,
+    uint8_t tx_key[32], uint8_t rx_key[32], uint8_t handshake_hash[32]);
 void    adaptx_x25519_kdf(uint8_t out_key[32], const uint8_t shared[32],
                           const uint8_t label[12]);
 
 int32_t adaptx_node_x25519_init(adaptx_node_t* node);
+int32_t adaptx_node_x25519_set_identity(adaptx_node_t* node, const uint8_t private_key[32]);
 int32_t adaptx_node_x25519_get_pubkey(const adaptx_node_t* node, uint8_t out_pub[32]);
 int32_t adaptx_node_x25519_derive_session(adaptx_node_t* node,
                                           const uint8_t peer_pub[32],

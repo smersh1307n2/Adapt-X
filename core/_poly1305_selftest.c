@@ -3,7 +3,7 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026 Smersh
  */
 
-/* Standalone verification of adapt_x_crypto.c Poly1305 against RFC 8439 §2.5.2. */
+/* Standalone verification of adapt_x_aead.c Poly1305 against RFC 8439 §2.5.2. */
 #include <stdio.h>
 #include <string.h>
 #include <stdint.h>
@@ -11,7 +11,7 @@
 static uint32_t u32_le_load(const uint8_t* p){return ((uint32_t)p[0])|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24);}
 static void u32_le_store(uint8_t* p,uint32_t v){p[0]=(uint8_t)v;p[1]=(uint8_t)(v>>8);p[2]=(uint8_t)(v>>16);p[3]=(uint8_t)(v>>24);}
 
-/* ---- copy of the Poly1305 block from adapt_x_crypto.c ---- */
+/* ---- copy of the Poly1305 block from adapt_x_aead.c ---- */
 typedef struct { uint32_t r[5]; uint32_t h[5]; uint32_t pad[4]; uint32_t leftover; uint8_t buffer[16]; } adaptx_poly1305_t;
 static void poly1305_init(adaptx_poly1305_t* st, const uint8_t* key) {
     st->r[0] = ( u32_le_load(key + 0)       ) & 0x3ffffff;

@@ -131,11 +131,10 @@ public sealed class UdpBootstrapIntegrationTests
     }
 
     [Fact]
-    public async Task EncryptedDirectMessage_IsDeliveredWhenPeersShareKey()
+    public async Task NoiseIkDirectMessage_IsDelivered()
     {
-        byte[] sharedKey = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
-        await using var sender = new AdaptXNode(CreateOptions(0x1111222233334444, sharedKey));
-        await using var receiver = new AdaptXNode(CreateOptions(0xAAAABBBBCCCCDDDD, sharedKey));
+        await using var sender = new AdaptXNode(CreateOptions(0x1111222233334444));
+        await using var receiver = new AdaptXNode(CreateOptions(0xAAAABBBBCCCCDDDD));
 
         var received = new TaskCompletionSource<byte[]>(
             TaskCreationOptions.RunContinuationsAsynchronously);
@@ -149,10 +148,38 @@ public sealed class UdpBootstrapIntegrationTests
         Assert.Equal(payload, await received.Task.WaitAsync(TimeSpan.FromSeconds(5)));
     }
 
-    private static AdaptXNodeOptions CreateOptions(ulong nodeId, byte[]? cryptoKey = null) => new()
+    [Fact]
+    public async Task SendToNodeAsync_MaxInteropPayload_IsDeliveredOverNoiseIk()
+    {
+        await using var sender = new AdaptXNode(CreateOptions(0x1111222233334444));
+        await using var receiver = new AdaptXNode(CreateOptions(0xAAAABBBBCCCCDDDD));
+
+        var received = new TaskCompletionSource<byte[]>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        receiver.MessageReceived += message => received.TrySetResult(message.Payload);
+
+        Assert.True(sender.AddSeed(receiver.LocalEndpoint!));
+        await Task.Delay(300);
+
+        byte[] payload = Enumerable.Range(0, sender.MaxApplicationPayloadBytes)
+            .Select(i => (byte)(i & 0xFF)).ToArray();
+        Assert.Equal(392, sender.MaxApplicationPayloadBytes);
+        Assert.True(await sender.SendToNodeAsync(receiver.NodeId, payload));
+        Assert.Equal(payload, await received.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+    }
+
+    [Fact]
+    public async Task SendMethods_RejectPayloadAboveInteropLimit()
+    {
+        await using var node = new AdaptXNode(CreateOptions(0x1111222233334444));
+        byte[] oversized = new byte[node.MaxApplicationPayloadBytes + 1];
+
+        Assert.False(await node.SendAsync((0xAAAABBBBCCCCDDDD, 0), oversized));
+        Assert.False(await node.SendToNodeAsync(0xAAAABBBBCCCCDDDD, oversized));
+    }
+    private static AdaptXNodeOptions CreateOptions(ulong nodeId) => new()
     {
         NodeId = nodeId,
-        CryptoKey = cryptoKey,
         BindPort = 0,
         StunServerHost = IPAddress.Loopback.ToString(),
         StunServerPort = 9,

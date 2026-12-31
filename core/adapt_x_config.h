@@ -142,8 +142,6 @@
 #define ADAPTX_FIND_NODE_MAX_LEGACY   ((ADAPTX_MAX_PACKET - ADAPTX_HEADER_SIZE - 16 - 1) / ADAPTX_NEIGHBOR_WIRE_SIZE_CFG)
 #define ADAPTX_FIND_NODE_MAX_EXT      ((ADAPTX_MAX_PACKET - ADAPTX_HEADER_SIZE - 16 - 1) / ADAPTX_NEIGHBOR_WIRE_EXT_SIZE)
 #define ADAPTX_FIND_NODE_MAX_COMPACT  ((ADAPTX_MAX_PACKET - 21) / ADAPTX_NEIGHBOR_WIRE_COMPACT_SIZE)
-#define ADAPTX_CRYPTO_KEY_SIZE        32
-#define ADAPTX_CRYPTO_NONCE_SIZE      12
 #define ADAPTX_PUNCH_MAX_PEERS        4
 #define ADAPTX_PUNCH_RETRIES          8
 #define ADAPTX_PUNCH_INTERVAL_MS      200
@@ -183,7 +181,7 @@
  *   MISC_OFFSET   = 1800
  *
  * Misc area layout (from MISC_OFFSET):
- *   +0   : 32B  crypto key
+ *   +0   : 32B  reserved (legacy key slot, unused)
  *   +32  : 6B   srflx addr
  *   +40  : 6B   seed addr (temp)
  *   +48  : 6B   punch addr (temp)
@@ -197,7 +195,6 @@
  * ESP32 total used: 900 + 136 + 16*28 + 64 = 900+136+448+64 = 1548 < 2048 ✅
  * PC    total used: 1800 + 136 + 64*28 + 64 = 1800+136+1792+64 = 3792 < 4096 ✅
  * ========================================================= */
-#define ADAPTX_MISC_CRYPTO_KEY_OFF    0
 #define ADAPTX_MISC_SRFLX_OFF         32
 #define ADAPTX_MISC_SEED_TEMP_OFF     40
 #define ADAPTX_MISC_PUNCH_TEMP_OFF    48

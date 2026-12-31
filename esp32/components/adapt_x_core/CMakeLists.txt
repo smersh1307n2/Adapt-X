@@ -21,8 +21,8 @@ idf_component_register(
         "${ADAPT_X_CORE_DIR}/adapt_x_transport.c"
         "${ADAPT_X_CORE_DIR}/adapt_x_discovery.c"
         "${ADAPT_X_CORE_DIR}/adapt_x_nat.c"
-        # adapt_x_punch.c, adapt_x_relay.c, adapt_x_crypto.c,
-        # adapt_x_node_bootstrap.c, adapt_x_socket.c are included by adapt_x_node.c.
+        # adapt_x_punch.c, adapt_x_relay.c, adapt_x_node_bootstrap.c,
+        # adapt_x_socket.c, adapt_x_x25519.c, adapt_x_aead.c and adapt_x_noise.c are included by adapt_x_node.c.
         "${CMAKE_CURRENT_LIST_DIR}/adapt_x_platform_esp32.c"
     INCLUDE_DIRS
         "${ADAPT_X_CORE_DIR}"
@@ -31,6 +31,7 @@ idf_component_register(
         mbedtls
         esp_timer
         lwip
+        nvs_flash
 )
 
 # Define ADAPTX_NATIVE to strip WASM-specific export attributes

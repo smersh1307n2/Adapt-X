@@ -946,30 +946,40 @@ public sealed class WasmCore : IDisposable
         return result;
     }
 
-    // ════════════════════════════════════════════
-    // ChaCha20 E2E Encryption
-    // ════════════════════════════════════════════
+    public int NodeX25519SetIdentity(int nodePtr, int privateKeyPtr)
+        => (int)Fn("adaptx_node_x25519_set_identity").Invoke(nodePtr, privateKeyPtr)!;
 
-    public int CryptoSetTxCounter(int nodePtr, ulong counter)
-        => (int)Fn("adaptx_crypto_set_tx_counter").Invoke(nodePtr, (long)counter)!;
+    public int X25519Public(int privateKeyPtr, int publicKeyPtr)
+        => (int)Fn("adaptx_x25519_public").Invoke(publicKeyPtr, privateKeyPtr)!;
 
-    public int CryptoEnable(int nodePtr, int keyPtr, byte keyLen)
-        => (int)Fn("adaptx_crypto_enable").Invoke(nodePtr, keyPtr, (int)keyLen)!;
+    public int NoiseIkInitiatorStart(int statePtr,
+        int localStaticPrivatePtr, int localStaticPublicPtr,
+        int responderStaticPublicPtr, int ephemeralPrivatePtr,
+        int payloadPtr, ushort payloadLen, int message1Ptr, ushort message1Max)
+        => (int)Fn("adaptx_noise_ik_initiator_start").Invoke(statePtr,
+            localStaticPrivatePtr, localStaticPublicPtr, responderStaticPublicPtr,
+            ephemeralPrivatePtr, payloadPtr, (int)payloadLen, message1Ptr, (int)message1Max)!;
 
-    public int CryptoEncrypt(int nodePtr, ulong peerHoloLo, ulong peerHoloHi, int bufPtr, ushort len, ushort bufMax)
-        => (int)Fn("adaptx_crypto_encrypt").Invoke(nodePtr, PutHolo(0, peerHoloLo, peerHoloHi), bufPtr, (int)len, (int)bufMax)!;
+    public int NoiseIkResponderRespond(int statePtr,
+        int responderStaticPrivatePtr, int responderStaticPublicPtr, int ephemeralPrivatePtr,
+        int message1Ptr, ushort message1Len, int payloadPtr, ushort payloadLen,
+        int message2Ptr, ushort message2Max, int peerStaticPublicPtr,
+        int peerPayloadPtr, ushort peerPayloadMax, int peerPayloadLenPtr,
+        int txKeyPtr, int rxKeyPtr, int handshakeHashPtr)
+        => (int)Fn("adaptx_noise_ik_responder_respond").Invoke(statePtr,
+            responderStaticPrivatePtr, responderStaticPublicPtr, ephemeralPrivatePtr,
+            message1Ptr, (int)message1Len, payloadPtr, (int)payloadLen,
+            message2Ptr, (int)message2Max, peerStaticPublicPtr,
+            peerPayloadPtr, (int)peerPayloadMax, peerPayloadLenPtr,
+            txKeyPtr, rxKeyPtr, handshakeHashPtr)!;
 
-    // Compat overload
-    public int CryptoEncrypt(int nodePtr, long peerHolo, int bufPtr, ushort len, ushort bufMax)
-        => CryptoEncrypt(nodePtr, (ulong)peerHolo, 0, bufPtr, len, bufMax);
-
-    public int CryptoDecrypt(int nodePtr, ulong peerHoloLo, ulong peerHoloHi, int bufPtr, ushort len)
-        => (int)Fn("adaptx_crypto_decrypt").Invoke(nodePtr, PutHolo(0, peerHoloLo, peerHoloHi), bufPtr, (int)len)!;
-
-    // Compat overload
-    public int CryptoDecrypt(int nodePtr, long peerHolo, int bufPtr, ushort len)
-        => CryptoDecrypt(nodePtr, (ulong)peerHolo, 0, bufPtr, len);
-
+    public int NoiseIkInitiatorFinish(int statePtr,
+        int message2Ptr, ushort message2Len, int peerPayloadPtr,
+        ushort peerPayloadMax, int peerPayloadLenPtr,
+        int txKeyPtr, int rxKeyPtr, int handshakeHashPtr)
+        => (int)Fn("adaptx_noise_ik_initiator_finish").Invoke(statePtr,
+            message2Ptr, (int)message2Len, peerPayloadPtr, (int)peerPayloadMax,
+            peerPayloadLenPtr, txKeyPtr, rxKeyPtr, handshakeHashPtr)!;
     /// <summary>Broadcast payload to all VNET members. Returns count sent or -1.</summary>
     public int NodeVnetBroadcast(int nodePtr, uint vnetId, int payloadPtr, ushort payloadLen, uint nowMs)
         => (int)Fn("adaptx_node_vnet_broadcast").Invoke(nodePtr, (int)vnetId,

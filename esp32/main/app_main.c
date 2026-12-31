@@ -21,6 +21,9 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <errno.h>
 #include <sys/socket.h>
 #include <sys/select.h>
 #include <netinet/in.h>
@@ -79,99 +82,6 @@ static void nvs_save_rejoin(const adaptx_node_t* node) {
 }
 
 static const char *TAG = "ADAPTX";
-#define ADAPTX_CRYPTO_COUNTER_BLOCK (1ULL << 32)
-
-static int crypto_hex_nibble(char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-
-/*
- * Reserve a durable nonce-counter range before enabling E2E encryption.
- * NVS stores the upper bound; each boot starts at the previous upper bound,
- * so a reset can never reuse a counter from the preceding boot.
- */
-static bool nvs_enable_crypto(adaptx_node_t *node) {
-    const char *hex = CONFIG_ADAPTX_CRYPTO_PSK;
-    if (hex[0] == '\0') {
-        ESP_LOGW(TAG, "E2E encryption disabled (ADAPTX_CRYPTO_PSK is empty)");
-        return true;
-    }
-    if (strlen(hex) != ADAPTX_CRYPTO_KEY_SIZE * 2u) {
-        ESP_LOGE(TAG, "E2E PSK must contain exactly 64 hexadecimal characters");
-        return false;
-    }
-
-    uint8_t key[ADAPTX_CRYPTO_KEY_SIZE];
-    for (size_t i = 0; i < sizeof(key); ++i) {
-        int hi = crypto_hex_nibble(hex[i * 2]);
-        int lo = crypto_hex_nibble(hex[i * 2 + 1]);
-        if (hi < 0 || lo < 0) {
-            ESP_LOGE(TAG, "E2E PSK contains a non-hexadecimal character");
-            memset(key, 0, sizeof(key));
-            return false;
-        }
-        key[i] = (uint8_t)((hi << 4) | lo);
-    }
-
-    nvs_handle_t h;
-    esp_err_t err = nvs_open(ADAPTX_NVS_NS, NVS_READWRITE, &h);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Cannot open NVS for crypto counter reservation: %s",
-                 esp_err_to_name(err));
-        memset(key, 0, sizeof(key));
-        return false;
-    }
-
-    uint64_t base = 1;
-    err = nvs_get_u64(h, "crypto_hi", &base);
-    if (err == ESP_ERR_NVS_NOT_FOUND) {
-        /* If NVS was erased while the same PSK is retained, do not restart
-         * the nonce counter at 1. Pick a fresh 63-bit starting point. */
-        base = (((uint64_t)esp_random() << 32) | (uint64_t)esp_random()) &
-               0x7FFFFFFFFFFFFFFFULL;
-        if (base == 0) base = 1;
-    } else if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Cannot read crypto counter reservation: %s",
-                 esp_err_to_name(err));
-        nvs_close(h);
-        memset(key, 0, sizeof(key));
-        return false;
-    }
-
-    if (base > UINT64_MAX - ADAPTX_CRYPTO_COUNTER_BLOCK) {
-        ESP_LOGE(TAG, "Crypto nonce counter exhausted; refusing unsafe reuse");
-        nvs_close(h);
-        memset(key, 0, sizeof(key));
-        return false;
-    }
-    uint64_t reserved_until = base + ADAPTX_CRYPTO_COUNTER_BLOCK;
-    err = nvs_set_u64(h, "crypto_hi", reserved_until);
-    if (err == ESP_OK) err = nvs_commit(h);
-    nvs_close(h);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Cannot persist crypto counter reservation: %s",
-                 esp_err_to_name(err));
-        memset(key, 0, sizeof(key));
-        return false;
-    }
-
-    int32_t counter_rc = adaptx_crypto_set_tx_counter(node, base);
-    int32_t enable_rc = counter_rc == 0
-        ? adaptx_crypto_enable(node, key, sizeof(key)) : -1;
-    memset(key, 0, sizeof(key));
-    if (counter_rc != 0 || enable_rc != 0) {
-        ESP_LOGE(TAG, "E2E crypto initialization failed (counter=%ld enable=%ld)",
-                 (long)counter_rc, (long)enable_rc);
-        return false;
-    }
-
-    ESP_LOGI(TAG, "E2E encryption enabled; durable nonce range reserved");
-    return true;
-}
-
 #include "adaptx_candidates.h"
 #include "adaptx_mqtt_bootstrap.h"
 #include "freertos/queue.h"
@@ -233,9 +143,6 @@ static bool nvs_enable_crypto(adaptx_node_t *node) {
 #ifndef CONFIG_ADAPTX_MQTT_ENABLE
 #define CONFIG_ADAPTX_MQTT_ENABLE 0
 #endif
-#ifndef CONFIG_ADAPTX_CRYPTO_PSK
-#define CONFIG_ADAPTX_CRYPTO_PSK ""
-#endif
 #ifndef CONFIG_ADAPTX_MQTT_URI
 #define CONFIG_ADAPTX_MQTT_URI "mqtts://broker.emqx.io:8883"
 #endif
@@ -266,7 +173,7 @@ typedef struct {
     uint8_t payload[ADAPTX_APP_MAX_PAYLOAD];
 } adaptx_app_tx_item_t;
 
-#define ADAPTX_APP_TX_QUEUE_DEPTH 2u
+#define ADAPTX_APP_TX_QUEUE_DEPTH 8u
 
 static QueueHandle_t s_app_tx_queue = NULL;
 
@@ -526,6 +433,294 @@ static socklen_t packed_to_sockaddr(const uint8_t* packed, uint8_t packed_len,
     return 0;
 }
 
+
+/* Noise IK direct-neighbor transport. Bootstrap only discovers endpoints; it
+ * never carries or derives Noise keys. Packets are encrypted hop-by-hop so
+ * intermediate AdaptX routers can forward ROUTE packets normally. */
+#define ADAPTX_NOISE_PEER_SLOTS 8u
+#define ADAPTX_NOISE_HELLO_SIZE 52u
+#define ADAPTX_NOISE_FRAME_HEADER 20u
+#define ADAPTX_NOISE_FRAME_OVERHEAD 36u
+
+typedef struct {
+    uint8_t used, hello_sent, initiator_pending, active;
+    uint8_t addr[ADAPTX_ADDR_SIZE], addr_len;
+    uint64_t node_id, remote_boot_nonce;
+    uint32_t hello_last_ms;
+    uint8_t remote_static[32];
+    adaptx_noise_ik_state_t handshake;
+    uint8_t tx_key[32], rx_key[32];
+    uint64_t tx_sequence, rx_highest, rx_bitmap;
+    uint8_t rx_initialized;
+} adaptx_noise_peer_t;
+
+static adaptx_noise_peer_t s_noise_peers[ADAPTX_NOISE_PEER_SLOTS];
+static uint8_t s_noise_static_private[32];
+static uint8_t s_noise_static_public[32];
+static uint64_t s_noise_boot_nonce;
+
+static uint64_t noise_read_u64le(const uint8_t *p) {
+    uint64_t v = 0;
+    for (unsigned i = 0; i < 8; ++i) v |= ((uint64_t)p[i]) << (8u * i);
+    return v;
+}
+static void noise_write_u64le(uint8_t *p, uint64_t v) {
+    for (unsigned i = 0; i < 8; ++i) p[i] = (uint8_t)(v >> (8u * i));
+}
+static bool noise_magic(const uint8_t *p, int n, const char *m) {
+    return p && n >= 4 && p[0] == (uint8_t)m[0] && p[1] == (uint8_t)m[1] &&
+           p[2] == (uint8_t)m[2] && p[3] == (uint8_t)m[3];
+}
+static adaptx_noise_peer_t *noise_peer_get(const uint8_t *addr, uint8_t addr_len) {
+    if (!addr || (addr_len != 6 && addr_len != 18)) return NULL;
+    adaptx_noise_peer_t *free_slot = NULL;
+    for (unsigned i = 0; i < ADAPTX_NOISE_PEER_SLOTS; ++i) {
+        adaptx_noise_peer_t *p = &s_noise_peers[i];
+        if (!p->used) { if (!free_slot) free_slot = p; continue; }
+        if (p->addr_len == addr_len && memcmp(p->addr, addr, addr_len) == 0) return p;
+    }
+    if (!free_slot) free_slot = &s_noise_peers[0];
+    memset(free_slot, 0, sizeof(*free_slot));
+    free_slot->used = 1;
+    free_slot->addr_len = addr_len;
+    memcpy(free_slot->addr, addr, addr_len);
+    free_slot->tx_sequence = 1;
+    return free_slot;
+}
+static void noise_peer_reset_session(adaptx_noise_peer_t *p) {
+    if (!p) return;
+    memset(&p->handshake, 0, sizeof(p->handshake));
+    memset(p->tx_key, 0, sizeof(p->tx_key));
+    memset(p->rx_key, 0, sizeof(p->rx_key));
+    p->active = 0;
+    p->initiator_pending = 0;
+    p->hello_sent = 0;
+    p->hello_last_ms = 0;
+    p->tx_sequence = 1;
+    p->rx_highest = 0;
+    p->rx_bitmap = 0;
+    p->rx_initialized = 0;
+}
+
+static adaptx_noise_peer_t *noise_peer_find(const uint8_t *addr, uint8_t addr_len) {
+    if (!addr) return NULL;
+    for (unsigned i = 0; i < ADAPTX_NOISE_PEER_SLOTS; ++i) {
+        adaptx_noise_peer_t *p = &s_noise_peers[i];
+        if (p->used && p->addr_len == addr_len && memcmp(p->addr, addr, addr_len) == 0) return p;
+    }
+    return NULL;
+}
+static void noise_send_hello(int sock, bool sock_is_v6, uint64_t node_id,
+                             const uint8_t *addr, uint8_t addr_len) {
+    adaptx_noise_peer_t *p = noise_peer_get(addr, addr_len);
+    if (!p || !s_noise_boot_nonce || p->active) return;
+    uint32_t now_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+    if (p->hello_sent && (uint32_t)(now_ms - p->hello_last_ms) < 1000u) return;
+    struct sockaddr_storage dst;
+    socklen_t dst_len = packed_to_sockaddr(addr, addr_len, sock_is_v6, &dst);
+    if (!dst_len) return;
+    uint8_t frame[ADAPTX_NOISE_HELLO_SIZE] = {'A','X','H','1'};
+    noise_write_u64le(frame + 4, node_id);
+    noise_write_u64le(frame + 12, s_noise_boot_nonce);
+    memcpy(frame + 20, s_noise_static_public, 32);
+    if (sendto(sock, frame, sizeof(frame), 0, (struct sockaddr *)&dst, dst_len) == (int)sizeof(frame)) {
+        p->hello_sent = 1;
+        p->hello_last_ms = now_ms;
+    }
+}
+static void noise_start_initiator(int sock, const struct sockaddr_storage *from,
+                                  socklen_t from_len, uint64_t node_id,
+                                  const adaptx_platform_t *platform,
+                                  adaptx_noise_peer_t *peer) {
+    if (!peer || !peer->node_id || peer->active || peer->initiator_pending ||
+        node_id > peer->node_id || !platform || !platform->random_bytes) {
+        return;
+    }
+    uint8_t ephemeral[32], m1[ADAPTX_MAX_PACKET];
+    int32_t rng_rc = platform->random_bytes(ephemeral, sizeof(ephemeral), platform->ctx);
+    if (rng_rc != 32) { ESP_LOGW(TAG, "Noise IK RNG failed rc=%ld", (long)rng_rc); return; }
+    memset(&peer->handshake, 0, sizeof(peer->handshake));
+    int32_t n = adaptx_noise_ik_initiator_start(&peer->handshake,
+        s_noise_static_private, s_noise_static_public, peer->remote_static,
+        ephemeral, NULL, 0, m1, sizeof(m1));
+    memset(ephemeral, 0, sizeof(ephemeral));
+    if (n < 96 || n > (int32_t)sizeof(m1)) {
+        ESP_LOGW(TAG, "Noise IK M1 build failed rc=%ld", (long)n);
+        return;
+    }
+    uint8_t frame[12 + ADAPTX_MAX_PACKET] = {'A','X','M','1'};
+    noise_write_u64le(frame + 4, node_id);
+    memcpy(frame + 12, m1, (size_t)n);
+    int sent = sendto(sock, frame, (size_t)(12 + n), 0,
+                      (const struct sockaddr *)from, from_len);
+    if (sent >= 0) {
+        peer->initiator_pending = 1;
+    } else ESP_LOGW(TAG, "Noise IK M1 send failed errno=%d", errno);
+}
+static int noise_handle_control(int sock, bool sock_is_v6, uint64_t node_id,
+                                const adaptx_platform_t *platform,
+                                const uint8_t *packet, int packet_len,
+                                const struct sockaddr_storage *from, socklen_t from_len,
+                                const uint8_t *packed_from, uint8_t packed_len) {
+    (void)sock_is_v6;
+    if (noise_magic(packet, packet_len, "AXH1")) {
+        if (packet_len != (int)ADAPTX_NOISE_HELLO_SIZE) return 1;
+        uint64_t remote_id = noise_read_u64le(packet + 4);
+        uint64_t remote_boot_nonce = noise_read_u64le(packet + 12);
+        if (!remote_id || remote_id == node_id || !remote_boot_nonce) return 1;
+        adaptx_noise_peer_t *p = noise_peer_get(packed_from, packed_len);
+        if (!p) return 1;
+        if ((p->remote_boot_nonce && p->remote_boot_nonce != remote_boot_nonce) ||
+            (p->node_id && (p->node_id != remote_id ||
+             memcmp(p->remote_static, packet + 20, 32) != 0)))
+            noise_peer_reset_session(p);
+        p->node_id = remote_id;
+        p->remote_boot_nonce = remote_boot_nonce;
+        memcpy(p->remote_static, packet + 20, 32);
+        /* Always answer a peer HELLO. Our first HELLO may have been lost or
+         * may have gone through a different NAT-mapped endpoint. */
+        if (!p->hello_sent || (uint32_t)((uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS) - p->hello_last_ms) >= 1000u) {
+            uint8_t hello[ADAPTX_NOISE_HELLO_SIZE] = {'A','X','H','1'};
+            noise_write_u64le(hello + 4, node_id);
+            noise_write_u64le(hello + 12, s_noise_boot_nonce);
+            memcpy(hello + 20, s_noise_static_public, 32);
+            int hello_sent = sendto(sock, hello, sizeof(hello), 0,
+                                    (const struct sockaddr *)from, from_len);
+            if (hello_sent == (int)sizeof(hello)) {
+                p->hello_sent = 1;
+                p->hello_last_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+            }
+        }
+        noise_start_initiator(sock, from, from_len, node_id, platform, p);
+        return 1;
+    }
+    if (noise_magic(packet, packet_len, "AXM1")) {
+        if (packet_len < 12 + 96 || packet_len > 12 + ADAPTX_MAX_PACKET) return 1;
+        uint64_t remote_id = noise_read_u64le(packet + 4);
+        adaptx_noise_peer_t *p = noise_peer_find(packed_from, packed_len);
+        if (!p || p->node_id != remote_id || !platform || !platform->random_bytes) return 1;
+        uint8_t ephemeral[32], m2[ADAPTX_MAX_PACKET], peer_static[32];
+        uint8_t peer_payload[ADAPTX_MAX_PACKET], tx[32], rx[32], hash[32];
+        uint16_t peer_payload_len = 0;
+        if (platform->random_bytes(ephemeral, sizeof(ephemeral), platform->ctx) != 32) return 1;
+        adaptx_noise_ik_state_t state;
+        memset(&state, 0, sizeof(state));
+        int32_t n = adaptx_noise_ik_responder_respond(&state,
+            s_noise_static_private, s_noise_static_public, ephemeral,
+            packet + 12, (uint16_t)(packet_len - 12), NULL, 0,
+            m2, sizeof(m2), peer_static, peer_payload, sizeof(peer_payload),
+            &peer_payload_len, tx, rx, hash);
+        memset(ephemeral, 0, sizeof(ephemeral));
+        if (n < 48 || memcmp(peer_static, p->remote_static, 32) != 0) {
+            ESP_LOGW(TAG, "Noise IK responder failed rc=%ld static_match=%u",
+                     (long)n, memcmp(peer_static, p->remote_static, 32) == 0);
+            memset(&state, 0, sizeof(state));
+            return 1;
+        }
+        memcpy(p->tx_key, tx, 32); memcpy(p->rx_key, rx, 32);
+        p->active = 1; p->initiator_pending = 0; p->tx_sequence = 1;
+        p->rx_initialized = 0; p->rx_highest = 0; p->rx_bitmap = 0;
+        ESP_LOGI(TAG, "Noise IK established responder peer=%016llx", (unsigned long long)p->node_id);
+        uint8_t frame[12 + ADAPTX_MAX_PACKET] = {'A','X','M','2'};
+        noise_write_u64le(frame + 4, node_id);
+        memcpy(frame + 12, m2, (size_t)n);
+        (void)sendto(sock, frame, (size_t)(12 + n), 0,
+                     (const struct sockaddr *)from, from_len);
+        memset(tx, 0, sizeof(tx)); memset(rx, 0, sizeof(rx));
+        memset(hash, 0, sizeof(hash)); memset(&state, 0, sizeof(state));
+        return 1;
+    }
+    if (noise_magic(packet, packet_len, "AXM2")) {
+        if (packet_len < 12 + 48 || packet_len > 12 + ADAPTX_MAX_PACKET) return 1;
+        uint64_t remote_id = noise_read_u64le(packet + 4);
+        adaptx_noise_peer_t *p = noise_peer_find(packed_from, packed_len);
+        if (!p || p->node_id != remote_id || !p->initiator_pending) return 1;
+        uint8_t peer_payload[ADAPTX_MAX_PACKET], tx[32], rx[32], hash[32];
+        uint16_t peer_payload_len = 0;
+        int32_t n = adaptx_noise_ik_initiator_finish(&p->handshake,
+            packet + 12, (uint16_t)(packet_len - 12),
+            peer_payload, sizeof(peer_payload), &peer_payload_len, tx, rx, hash);
+        if (n >= 0) {
+            memcpy(p->tx_key, tx, 32); memcpy(p->rx_key, rx, 32);
+            p->active = 1; p->initiator_pending = 0; p->tx_sequence = 1;
+            p->rx_initialized = 0; p->rx_highest = 0; p->rx_bitmap = 0;
+            ESP_LOGI(TAG, "Noise IK established initiator peer=%016llx", (unsigned long long)p->node_id);
+        }
+        if (n < 0) ESP_LOGW(TAG, "Noise IK initiator finish failed rc=%ld", (long)n);
+        memset(&p->handshake, 0, sizeof(p->handshake));
+        memset(tx, 0, sizeof(tx)); memset(rx, 0, sizeof(rx)); memset(hash, 0, sizeof(hash));
+        return 1;
+    }
+    return 0;
+}
+static bool noise_replay_allowed(const adaptx_noise_peer_t *p, uint64_t seq) {
+    if (!p->rx_initialized || seq > p->rx_highest) return true;
+    uint64_t delta = p->rx_highest - seq;
+    return delta < 64 && (p->rx_bitmap & (UINT64_C(1) << delta)) == 0;
+}
+static void noise_replay_commit(adaptx_noise_peer_t *p, uint64_t seq) {
+    if (!p->rx_initialized) {
+        p->rx_initialized = 1; p->rx_highest = seq; p->rx_bitmap = 1; return;
+    }
+    if (seq > p->rx_highest) {
+        uint64_t shift = seq - p->rx_highest;
+        p->rx_bitmap = shift >= 64 ? 1u : (p->rx_bitmap << shift) | 1u;
+        p->rx_highest = seq;
+    } else p->rx_bitmap |= UINT64_C(1) << (p->rx_highest - seq);
+}
+static int noise_encrypt_packet(const adaptx_platform_t *platform,
+                                uint64_t node_id, const uint8_t *addr, uint8_t addr_len,
+                                const uint8_t *plain, uint16_t plain_len,
+                                uint8_t *out, uint16_t out_max) {
+    adaptx_noise_peer_t *p = noise_peer_find(addr, addr_len);
+    if (!p || !p->active || !platform || !platform->crypto_encrypt ||
+        p->tx_sequence == UINT64_MAX || (uint32_t)plain_len + ADAPTX_NOISE_FRAME_OVERHEAD > out_max)
+        return 0;
+    uint64_t seq = p->tx_sequence++;
+    out[0]='A'; out[1]='X'; out[2]='D'; out[3]='1';
+    noise_write_u64le(out + 4, node_id);
+    noise_write_u64le(out + 12, seq);
+    uint8_t nonce[12];
+    nonce[0]=(uint8_t)(node_id >> 24); nonce[1]=(uint8_t)(node_id >> 16);
+    nonce[2]=(uint8_t)(node_id >> 8); nonce[3]=(uint8_t)node_id;
+    noise_write_u64le(nonce + 4, seq);
+    memcpy(out + ADAPTX_NOISE_FRAME_HEADER, plain, plain_len);
+    int32_t n = platform->crypto_encrypt(p->tx_key, nonce, out, ADAPTX_NOISE_FRAME_HEADER,
+        out + ADAPTX_NOISE_FRAME_HEADER, plain_len,
+        (uint16_t)(out_max - ADAPTX_NOISE_FRAME_HEADER), platform->ctx);
+    memset(nonce, 0, sizeof(nonce));
+    return n == (int32_t)(plain_len + 16u) ? (int)(ADAPTX_NOISE_FRAME_HEADER + n) : -1;
+}
+static int noise_decrypt_packet(const adaptx_platform_t *platform,
+                                const uint8_t *addr, uint8_t addr_len,
+                                uint8_t *frame, int frame_len) {
+    if (!noise_magic(frame, frame_len, "AXD1")) return 0;
+    if (frame_len < (int)ADAPTX_NOISE_FRAME_OVERHEAD) return -1;
+    uint64_t sender_id = noise_read_u64le(frame + 4);
+    uint64_t seq = noise_read_u64le(frame + 12);
+    adaptx_noise_peer_t *p = noise_peer_find(addr, addr_len);
+    if (!p || !p->active || p->node_id != sender_id || !platform || !platform->crypto_decrypt ||
+        !noise_replay_allowed(p, seq)) return -1;
+    uint16_t cipher_len = (uint16_t)(frame_len - ADAPTX_NOISE_FRAME_OVERHEAD);
+    uint8_t aad[ADAPTX_NOISE_FRAME_HEADER], nonce[12];
+    memcpy(aad, frame, sizeof(aad));
+    nonce[0]=(uint8_t)(sender_id >> 24); nonce[1]=(uint8_t)(sender_id >> 16);
+    nonce[2]=(uint8_t)(sender_id >> 8); nonce[3]=(uint8_t)sender_id;
+    noise_write_u64le(nonce + 4, seq);
+    memmove(frame, frame + ADAPTX_NOISE_FRAME_HEADER, cipher_len);
+    memcpy(frame + cipher_len, frame + ADAPTX_NOISE_FRAME_HEADER + cipher_len, 16);
+    int32_t n = platform->crypto_decrypt(p->rx_key, nonce, aad, sizeof(aad),
+        frame, (uint16_t)(cipher_len + 16u), platform->ctx);
+    memset(nonce, 0, sizeof(nonce));
+    if (n != cipher_len) return -1;
+    noise_replay_commit(p, seq);
+    return n;
+}
+static bool noise_session_active(const uint8_t *addr, uint8_t addr_len) {
+    adaptx_noise_peer_t *p = noise_peer_find(addr, addr_len);
+    return p && p->active;
+}
+
 static bool parse_ip_literal(const char* ip_str, uint16_t port, uint8_t* out, uint8_t* out_len) {
     struct in_addr a4;
     if (inet_pton(AF_INET, ip_str, &a4) == 1) {
@@ -656,11 +851,22 @@ static void adaptx_task(void* pvParameters) {
     /* Register ESP32 mbedTLS ChaCha20-Poly1305 callbacks. */
     adaptx_platform_t platform = adaptx_esp32_platform();
     adaptx_node_set_platform(node, &platform);
-    if (!nvs_enable_crypto(node)) {
-        ESP_LOGE(TAG, "Stopping node because configured E2E encryption could not be initialized safely");
+    if (!platform.identity_load || platform.identity_load(s_noise_static_private, platform.ctx) != 32 ||
+        adaptx_x25519_public(s_noise_static_public, s_noise_static_private) != 0) {
+        ESP_LOGE(TAG, "Noise IK static identity initialization failed");
         vTaskDelete(NULL);
         return;
     }
+    ESP_LOGI(TAG, "Noise IK static identity ready");
+    uint8_t noise_boot_bytes[8] = {0};
+    if (!platform.random_bytes || platform.random_bytes(noise_boot_bytes, sizeof(noise_boot_bytes), platform.ctx) != 8) {
+        ESP_LOGE(TAG, "Noise IK boot nonce generation failed");
+        vTaskDelete(NULL);
+        return;
+    }
+    s_noise_boot_nonce = noise_read_u64le(noise_boot_bytes);
+    memset(noise_boot_bytes, 0, sizeof(noise_boot_bytes));
+    if (!s_noise_boot_nonce) s_noise_boot_nonce = 1;
     const uint32_t heap_after_core = esp_get_free_heap_size();
     ESP_LOGI(TAG, "MEM[core-init] heap_delta=%ld bytes (node object is static BSS; see ELF symbol report)",
              (long)heap_before_core - (long)heap_after_core);
@@ -825,7 +1031,7 @@ static void adaptx_task(void* pvParameters) {
 #endif
 
     /* Buffers (v12: match ADAPTX_MAX_PACKET=512B MTU) */
-    uint8_t rx_buf[ADAPTX_MAX_PACKET];
+    uint8_t rx_buf[ADAPTX_MAX_PACKET + ADAPTX_NOISE_FRAME_OVERHEAD];
     adaptx_outgoing_t out_pkt;
     adaptx_stats_t stats;
     uint32_t last_stats_ms = 0;
@@ -862,6 +1068,28 @@ static void adaptx_task(void* pvParameters) {
         socklen_t from_len = sizeof(from_addr);
         int rx_len = recvfrom(sock, rx_buf, sizeof(rx_buf), 0,
                                (struct sockaddr*)&from_addr, &from_len);
+
+        if (rx_len > 0) {
+            uint8_t noise_from[ADAPTX_ADDR_SIZE];
+            uint8_t noise_from_len = sockaddr_to_packed(&from_addr, noise_from);
+            if (noise_from_len > 0) {
+                if (noise_handle_control(sock, sock_is_v6, node_id, &platform,
+                                         rx_buf, rx_len, &from_addr, from_len,
+                                         noise_from, noise_from_len)) {
+                    rx_len = 0;
+                } else if (noise_magic(rx_buf, rx_len, "AXD1")) {
+                    int plain_len = noise_decrypt_packet(&platform, noise_from,
+                                                          noise_from_len, rx_buf, rx_len);
+                    if (plain_len < 0) rx_len = 0;
+                    else rx_len = plain_len;
+                } else if (!is_stun_packet(rx_buf, rx_len)) {
+                    if (noise_session_active(noise_from, noise_from_len))
+                        rx_len = 0; /* established sessions never accept plaintext downgrade */
+                    else
+                        noise_send_hello(sock, sock_is_v6, node_id, noise_from, noise_from_len);
+                }
+            }
+        }
 
         if (rx_len >= 20 && is_stun_packet(rx_buf, rx_len)) {
             uint8_t previous[ADAPTX_ADDR_SIZE] = {0};
@@ -907,22 +1135,42 @@ static void adaptx_task(void* pvParameters) {
                 adaptx_on_receive(node, rx_buf, (uint16_t)rx_len,
                                    packed_from, packed_from_len, now_ms);
 #if CONFIG_ADAPTX_MQTT_ENABLE
-                if (rx_len >= 32 && rx_buf[0] == ADAPTX_MSG_PING &&
+                if (rx_len >= (ADAPTX_HEADER_SIZE + 12) &&
+                    rx_buf[0] == ADAPTX_MSG_PING &&
                     packed_from_len == 6 && is_public_ipv4_endpoint(packed_from)) {
                     uint8_t own_ep4[6] = {0};
                     int32_t own_ep4_len = adaptx_ice_get_srflx(node, own_ep4, sizeof(own_ep4));
                     bool same_public_ip = own_ep4_len == 6 &&
                                           memcmp(own_ep4, packed_from, 4) == 0;
+                    adaptx_packet_header_t ping_header;
+                    uint32_t ping_timestamp = 0;
+                    uint64_t ping_node_id = 0;
+                    int32_t header_len = adaptx_wire_read_header(
+                        rx_buf, (uint16_t)rx_len, &ping_header);
+                    int32_t ping_len = adaptx_wire_read_ping(
+                        rx_buf, (uint16_t)rx_len, &ping_timestamp, &ping_node_id);
+                    /* PING carries only the low 64 bits of NodeID; src_id is
+                     * truncated from the full 128-bit identity and cannot be
+                     * reconstructed from this payload. Validate the wire
+                     * structure here; exact NodeID+endpoint binding is checked
+                     * against the authenticated MQTT probe history below. */
+                    bool valid_ping = header_len == ADAPTX_HEADER_SIZE &&
+                        ping_header.type == ADAPTX_MSG_PING &&
+                        ping_len == (ADAPTX_HEADER_SIZE + 12) &&
+                        ping_len <= rx_len && ping_node_id != 0;
                     if (own_ep4_len != 6) {
                         ESP_LOGW(TAG, "Ignoring public PING until STUN mapping is known");
                     } else if (same_public_ip) {
                         ESP_LOGW(TAG, "Ignoring self-hairpin PING from our own public IP %u.%u.%u.%u",
                                  packed_from[0], packed_from[1], packed_from[2], packed_from[3]);
+                    } else if (valid_ping) {
+                        adaptx_mqtt_mark_endpoint_verified(
+                            packed_from, packed_from_len, ping_node_id, now_ms);
                     } else {
-                        adaptx_mqtt_mark_endpoint_verified();
-                        ESP_LOGI(TAG, "External UDP endpoint verified by PING from %u.%u.%u.%u:%u",
-                                 packed_from[0], packed_from[1], packed_from[2], packed_from[3],
-                                 ((unsigned)packed_from[4] << 8) | packed_from[5]);
+                        ESP_LOGD(TAG, "Ignoring malformed external PING (rx=%d parsed=%d header=%d type=%u node=%016llX)",
+                                 (int)rx_len, (int)ping_len, (int)header_len,
+                                 (unsigned)ping_header.type,
+                                 (unsigned long long)ping_node_id);
                     }
                 }
 #endif
@@ -1146,7 +1394,21 @@ static void adaptx_task(void* pvParameters) {
             socklen_t dest_len = packed_to_sockaddr(out_pkt.addr, out_pkt.addr_len, sock_is_v6, &dest_addr);
             if (dest_len == 0) continue;
 
-            int sent = sendto(sock, out_pkt.data, out_pkt.data_len, 0,
+            uint8_t noise_frame[ADAPTX_MAX_PACKET + ADAPTX_NOISE_FRAME_OVERHEAD];
+            const uint8_t *wire_data = out_pkt.data;
+            uint16_t wire_len = out_pkt.data_len;
+            if (!is_stun_packet(out_pkt.data, out_pkt.data_len)) {
+                noise_send_hello(sock, sock_is_v6, node_id, out_pkt.addr, out_pkt.addr_len);
+                int encrypted_len = noise_encrypt_packet(&platform, node_id,
+                    out_pkt.addr, out_pkt.addr_len, out_pkt.data, out_pkt.data_len,
+                    noise_frame, sizeof(noise_frame));
+                if (encrypted_len < 0) continue; /* never fall back to plaintext after session activation */
+                if (encrypted_len > 0) {
+                    wire_data = noise_frame;
+                    wire_len = (uint16_t)encrypted_len;
+                }
+            }
+            int sent = sendto(sock, wire_data, wire_len, 0,
                               (struct sockaddr*)&dest_addr, dest_len);
             if (is_stun_packet(out_pkt.data, out_pkt.data_len) && out_pkt.addr_len == 6) {
                 ESP_LOGI(TAG, "STUN UDP TX -> %u.%u.%u.%u:%u result=%d errno=%d",
@@ -1225,6 +1487,81 @@ static void adaptx_task(void* pvParameters) {
     }
 }
 
+/* UART console used for interactive application-message testing.
+ * Messages still travel through the normal AdaptX APP/ROUTE path over UDP;
+ * the console is only an input surface and is not a network transport. */
+static void adaptx_console_task(void *pvParameters) {
+    (void)pvParameters;
+    char line[ADAPTX_APP_MAX_PAYLOAD + 48];
+    ESP_LOGI(TAG, "User message console ready: msg <node_id_hex> <text> | help");
+
+    for (;;) {
+        if (fgets(line, sizeof(line), stdin) == NULL) {
+            vTaskDelay(pdMS_TO_TICKS(100));
+            continue;
+        }
+
+        size_t line_len = strlen(line);
+        bool complete_line = line_len > 0 &&
+            (line[line_len - 1] == '\n' || line[line_len - 1] == '\r');
+        if (!complete_line && !feof(stdin)) {
+            int ch;
+            while ((ch = getchar()) != '\n' && ch != EOF) { }
+            ESP_LOGW(TAG, "User message rejected: input line is too long");
+            clearerr(stdin);
+            continue;
+        }
+        while (line_len > 0 &&
+               (line[line_len - 1] == '\n' || line[line_len - 1] == '\r'))
+            line[--line_len] = '\0';
+
+        char *cursor = line;
+        while (*cursor == ' ' || *cursor == '\t') cursor++;
+        if (strcmp(cursor, "help") == 0 || strcmp(cursor, "?") == 0) {
+            ESP_LOGI(TAG, "Usage: msg <16-hex-digit NodeID> <UTF-8 text>");
+            continue;
+        }
+        if (strncmp(cursor, "msg ", 4) != 0 &&
+            strncmp(cursor, "msg\t", 4) != 0) {
+            if (*cursor != '\0')
+                ESP_LOGW(TAG, "Unknown console command; type help");
+            continue;
+        }
+
+        cursor += 3;
+        while (*cursor == ' ' || *cursor == '\t') cursor++;
+        errno = 0;
+        char *id_end = NULL;
+        unsigned long long target = strtoull(cursor, &id_end, 16);
+        if (errno == ERANGE || id_end == cursor || target == 0 ||
+            (*id_end != ' ' && *id_end != '\t')) {
+            ESP_LOGW(TAG, "Usage: msg <16-hex-digit NodeID> <UTF-8 text>");
+            continue;
+        }
+
+        cursor = id_end;
+        while (*cursor == ' ' || *cursor == '\t') cursor++;
+        size_t payload_len = strlen(cursor);
+        if (payload_len == 0) {
+            ESP_LOGW(TAG, "Message text is empty");
+            continue;
+        }
+        if (payload_len > ADAPTX_APP_MAX_PAYLOAD) {
+            ESP_LOGW(TAG, "Message too large: %u bytes (max %u)",
+                     (unsigned)payload_len, (unsigned)ADAPTX_APP_MAX_PAYLOAD);
+            continue;
+        }
+
+        if (adaptx_app_send((uint64_t)target, (const uint8_t *)cursor,
+                            (uint16_t)payload_len)) {
+            ESP_LOGI(TAG, "APP TX queued to NodeID=0x%016llX bytes=%u",
+                     target, (unsigned)payload_len);
+        } else {
+            ESP_LOGW(TAG, "APP TX queue full or unavailable");
+        }
+    }
+}
+
 /* ═══════════════════════════════════════════
  * Entry point
  * ═══════════════════════════════════════════ */
@@ -1236,10 +1573,6 @@ void app_main(void) {
         ESP_LOGE(TAG, "Cannot create application TX queue");
         return;
     }
-    /* Temporary MQTT bootstrap connection diagnostics. */
-    esp_log_level_set("esp-tls", ESP_LOG_DEBUG);
-    esp_log_level_set("esp-tls-mbedtls", ESP_LOG_DEBUG);
-    esp_log_level_set("HTTP_CLIENT", ESP_LOG_DEBUG);
     ESP_LOGI(TAG, "╔════════════════════════════════════╗");
     ESP_LOGI(TAG, "║  ADAPT-X Node for ESP32            ║");
     ESP_LOGI(TAG, "╚════════════════════════════════════╝");
@@ -1260,6 +1593,13 @@ void app_main(void) {
 
     /* Allow Wi-Fi Modem Sleep while the non-blocking UDP task polls with vTaskDelay. */
     (void)esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+
+    /* UART console is only an application input; message transport remains direct UDP. */
+    BaseType_t console_result = xTaskCreate(adaptx_console_task, "adaptx_console",
+                                             4096, NULL, 3, NULL);
+    if (console_result != pdPASS)
+        ESP_LOGW(TAG, "User message console unavailable (heap=%u)",
+                 (unsigned)esp_get_free_heap_size());
 
     /* Main networking task owns RX buffers and bootstrap peer state: reserve 16KB. */
     BaseType_t task_result = xTaskCreate(adaptx_task, "adaptx", 16384, NULL, 5, NULL);

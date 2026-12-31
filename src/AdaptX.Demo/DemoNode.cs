@@ -86,18 +86,18 @@ public sealed class DemoNode : IAsyncDisposable
     {
         byte[] payload = System.Text.Encoding.UTF8.GetBytes(text);
         bool ok = await _node.SendAsync(destHolo, payload);
-        Interlocked.Increment(ref _messagesSent);
+        if (ok) Interlocked.Increment(ref _messagesSent);
         AdaptXLogger.Log(LogCategory.Message,
-            $"→ To 0x{destHolo.Hi:X16}{destHolo.Lo:X16} | {(ok ? "sent" : "failed")} | \"{text}\"", _tag);
+            $"→ To 0x{destHolo.Hi:X16}{destHolo.Lo:X16} | {(ok ? "queued" : "rejected")} | \"{text}\"", _tag);
     }
 
     public async Task SendToNodeAsync(ulong targetNodeId, string text)
     {
         byte[] payload = Encoding.UTF8.GetBytes(text);
         bool ok = await _node.SendToNodeAsync(targetNodeId, payload);
-        Interlocked.Increment(ref _messagesSent);
+        if (ok) Interlocked.Increment(ref _messagesSent);
         AdaptXLogger.Log(LogCategory.Message,
-            $"→ To NodeID 0x{targetNodeId:X16} | {(ok ? "queued" : "failed")} | \"{text}\"", _tag);
+            $"→ To NodeID 0x{targetNodeId:X16} | {(ok ? "queued" : "rejected")} | \"{text}\"", _tag);
     }
 
     public void AddSeed(IPEndPoint ep)

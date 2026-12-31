@@ -535,6 +535,15 @@ typedef struct {
     bool                    endpoint_verified;
     bool                    ep_dirty;
     uint32_t                last_probe_ms;
+    uint32_t                pending_probe_ms;
+    uint8_t                 pending_probe_count;
+    char                    pending_probe_nodes[ADAPTX_MQTT_SLOT_COUNT][17];
+    uint8_t                 pending_probe_eps[ADAPTX_MQTT_SLOT_COUNT][6];
+    uint8_t                 punch_probe_count;
+    uint8_t                 punch_probe_next;
+    uint32_t                punch_probe_ms[8];
+    char                    punch_probe_nodes[8][17];
+    uint8_t                 punch_probe_eps[8][6];
     bool                    switch_broker_pending;
     uint8_t                 consecutive_failures;
     uint8_t                 broker_index;
@@ -566,6 +575,25 @@ static adaptx_mqtt_ctx_t s_mqtt;
 static int64_t current_unix_sec_or_zero(void) {
     time_t now = time(NULL);
     return now >= ADAPTX_MQTT_MIN_VALID_UNIX_SEC ? (int64_t)now : 0;
+}
+
+/* Remember an authenticated MQTT punch target before sending UDP PING.
+ * The reciprocal PING must come from this exact node ID and endpoint. */
+static void remember_punch_probe(const char *node_id_hex, const uint8_t ep4[6]) {
+    if (!s_mqtt.started || s_mqtt.lock == NULL || node_id_hex == NULL ||
+        ep4 == NULL || strlen(node_id_hex) != 16) return;
+
+    uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000ULL);
+    if (xSemaphoreTake(s_mqtt.lock, pdMS_TO_TICKS(50)) == pdTRUE) {
+        uint8_t index = s_mqtt.punch_probe_next;
+        memcpy(s_mqtt.punch_probe_nodes[index], node_id_hex, 16);
+        s_mqtt.punch_probe_nodes[index][16] = '\0';
+        memcpy(s_mqtt.punch_probe_eps[index], ep4, 6);
+        s_mqtt.punch_probe_ms[index] = now_ms;
+        s_mqtt.punch_probe_next = (uint8_t)((index + 1u) % 8u);
+        if (s_mqtt.punch_probe_count < 8u) s_mqtt.punch_probe_count++;
+        xSemaphoreGive(s_mqtt.lock);
+    }
 }
 
 static void enqueue_ep4(QueueHandle_t q, const uint8_t ep4[6]) {
@@ -669,6 +697,7 @@ static void handle_mqtt_data(esp_mqtt_event_handle_t event) {
         uint8_t from_ep4[6];
         if (adaptx_mqtt_parse_punch(data, (size_t)event->data_len, from_id, from_ep4) &&
             !equals_ignore_case(from_id, s_mqtt.node_id_hex)) {
+            remember_punch_probe(from_id, from_ep4);
             enqueue_ep4(s_mqtt.punch_queue, from_ep4);
             ESP_LOGI(MQTT_TAG, "Punch signal from %s (%u.%u.%u.%u:%u)",
                      from_id, from_ep4[0], from_ep4[1], from_ep4[2], from_ep4[3],
@@ -726,9 +755,10 @@ static void mqtt_event_handler(void *arg, esp_event_base_t base,
             ESP_LOGI(MQTT_TAG, "SUBACK msg_id=%d", event->msg_id);
             break;
         case MQTT_EVENT_DATA:
-            ESP_LOGI(MQTT_TAG, "DATA topic=%.*s len=%d payload=%.*s",
+            /* Payloads contain public endpoint metadata; do not dump retained frames. */
+            ESP_LOGD(MQTT_TAG, "DATA topic=%.*s len=%d",
                      event->topic_len, event->topic ? event->topic : "",
-                     event->data_len, event->data_len, event->data ? event->data : "");
+                     event->data_len);
             handle_mqtt_data(event);
             break;
         case MQTT_EVENT_ERROR:
@@ -879,8 +909,10 @@ void adaptx_mqtt_update_endpoint(const uint8_t *ep4, uint8_t ep4_len) {
             memcpy(s_mqtt.my_ep4, ep4, 6);
             s_mqtt.has_ep4 = true;
             s_mqtt.endpoint_verified = false;
-            s_mqtt.ep_dirty = false; /* Do not register until an external peer reaches this endpoint. */
+            s_mqtt.ep_dirty = true; /* Provisional publication enables cold-start discovery. */
             s_mqtt.last_probe_ms = 0;
+            s_mqtt.pending_probe_ms = 0;
+            s_mqtt.pending_probe_count = 0;
             s_mqtt.last_publish_ms = 0;
             s_mqtt.my_slot = -1;
         }
@@ -892,19 +924,53 @@ void adaptx_mqtt_update_endpoint(const uint8_t *ep4, uint8_t ep4_len) {
     }
 }
 
-void adaptx_mqtt_mark_endpoint_verified(void) {
-    if (!s_mqtt.started || s_mqtt.lock == NULL) return;
+void adaptx_mqtt_mark_endpoint_verified(const uint8_t *peer_ep4,
+                                        uint8_t peer_ep4_len,
+                                        uint64_t peer_node_id,
+                                        uint32_t now_ms) {
+    if (!s_mqtt.started || s_mqtt.lock == NULL ||
+        peer_ep4 == NULL || peer_ep4_len != 6 || peer_node_id == 0) return;
+
+    char peer_id_hex[17];
+    snprintf(peer_id_hex, sizeof(peer_id_hex), "%016llX",
+             (unsigned long long)peer_node_id);
     bool newly_verified = false;
     if (xSemaphoreTake(s_mqtt.lock, pdMS_TO_TICKS(50)) == pdTRUE) {
-        if (s_mqtt.has_ep4 && !s_mqtt.endpoint_verified) {
+        bool matches_requested_peer = false;
+        bool table_probe_is_recent = s_mqtt.pending_probe_count > 0 &&
+            (uint32_t)(now_ms - s_mqtt.pending_probe_ms) <= 30000u;
+        if (table_probe_is_recent) {
+            for (uint8_t i = 0; i < s_mqtt.pending_probe_count; i++) {
+                if (equals_ignore_case(s_mqtt.pending_probe_nodes[i], peer_id_hex) &&
+                    memcmp(s_mqtt.pending_probe_eps[i], peer_ep4, 6) == 0) {
+                    matches_requested_peer = true;
+                    break;
+                }
+            }
+        }
+        for (uint8_t i = 0; !matches_requested_peer &&
+             i < s_mqtt.punch_probe_count; i++) {
+            if ((uint32_t)(now_ms - s_mqtt.punch_probe_ms[i]) <= 30000u &&
+                equals_ignore_case(s_mqtt.punch_probe_nodes[i], peer_id_hex) &&
+                memcmp(s_mqtt.punch_probe_eps[i], peer_ep4, 6) == 0) {
+                matches_requested_peer = true;
+            }
+        }
+        if (s_mqtt.has_ep4 && !s_mqtt.endpoint_verified &&
+            matches_requested_peer) {
             s_mqtt.endpoint_verified = true;
             s_mqtt.ep_dirty = true;
+            s_mqtt.pending_probe_count = 0;
+            s_mqtt.pending_probe_ms = 0;
+            s_mqtt.punch_probe_count = 0;
+            s_mqtt.punch_probe_next = 0;
             newly_verified = true;
         }
         xSemaphoreGive(s_mqtt.lock);
     }
     if (newly_verified) {
-        ESP_LOGI(MQTT_TAG, "External UDP endpoint verified; MQTT slot registration enabled");
+        ESP_LOGI(MQTT_TAG, "External UDP endpoint verified by requested peer %s",
+                 peer_id_hex);
     }
 }
 
@@ -974,6 +1040,20 @@ void adaptx_mqtt_step(uint32_t now_ms) {
                 probe_count++;
             }
             s_mqtt.last_probe_ms = now_ms;
+            s_mqtt.pending_probe_count = probe_count;
+            s_mqtt.pending_probe_ms = probe_count > 0 ? now_ms : 0;
+            for (uint8_t i = 0; i < probe_count; i++) {
+                memcpy(s_mqtt.pending_probe_nodes[i], probe_targets[i], 16);
+                s_mqtt.pending_probe_nodes[i][16] = '\0';
+                for (int j = 0; j < (int)ADAPTX_MQTT_SLOT_COUNT; j++) {
+                    const adaptx_mqtt_slot_t *slot = &s_mqtt.table.slots[j];
+                    if (slot->occupied &&
+                        equals_ignore_case(slot->node_id_hex, probe_targets[i])) {
+                        memcpy(s_mqtt.pending_probe_eps[i], slot->ep4, 6);
+                        break;
+                    }
+                }
+            }
         }
         xSemaphoreGive(s_mqtt.lock);
     }
@@ -985,7 +1065,8 @@ void adaptx_mqtt_step(uint32_t now_ms) {
         ESP_LOGW(MQTT_TAG, "No live MQTT peers available to verify external endpoint yet");
     }
 
-    /* 3. Publish or refresh our retained slot only after external verification. */
+    /* 3. Publish provisionally to break the cold-start discovery deadlock.
+     * A matching response to our own probe upgrades it to verified. */
     bool do_publish = false;
     int prev_slot = -1;
     int slot_to_use = -1;
@@ -996,7 +1077,7 @@ void adaptx_mqtt_step(uint32_t now_ms) {
     esp_mqtt_client_handle_t client = NULL;
 
     if (xSemaphoreTake(s_mqtt.lock, pdMS_TO_TICKS(50)) == pdTRUE) {
-        bool ready = s_mqtt.connected && s_mqtt.has_ep4 && s_mqtt.endpoint_verified &&
+        bool ready = s_mqtt.connected && s_mqtt.has_ep4 &&
                      s_mqtt.client != NULL &&
                      (now_ms - s_mqtt.connected_at_ms >= ADAPTX_MQTT_SYNC_WAIT_MS);
         bool refresh_due = s_mqtt.last_publish_ms == 0 ||
@@ -1036,7 +1117,8 @@ void adaptx_mqtt_step(uint32_t now_ms) {
             (void)esp_mqtt_client_publish(client, old_topic, "", 0, 0, 1);
         }
         (void)esp_mqtt_client_publish(client, topic, payload, payload_len, 0, 1);
-        ESP_LOGI(MQTT_TAG, "Published slot=%d payload=%s", slot_to_use, payload);
+        ESP_LOGI(MQTT_TAG, "Published %s MQTT endpoint slot=%d",
+                 s_mqtt.endpoint_verified ? "verified" : "provisional", slot_to_use);
     }
 }
 
