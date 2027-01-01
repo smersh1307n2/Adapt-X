@@ -18,8 +18,8 @@ static bool pending_add(adaptx_node_t* node,
                         adaptx_holo_t dst_holo,
                         const uint8_t* dst_addr, uint8_t dst_addr_len,
                         const uint8_t* data, uint16_t data_len,
-                        uint32_t now_ms);
-static void pending_remove(adaptx_node_t* node, adaptx_holo_t dst_holo);
+                        uint32_t msg_id, uint32_t now_ms);
+static void pending_remove(adaptx_node_t* node, adaptx_holo_t dst_holo, uint32_t msg_id);
 static void pending_tick(adaptx_node_t* node, uint32_t now_ms);
 
 static int adaptx_memcmp_local(const uint8_t* a, const uint8_t* b, uint16_t len) {
@@ -104,7 +104,7 @@ struct adaptx_node {
     uint8_t                 outbox_count;
 
 #if ADAPTX_RETX_MAX > 0
-    /* Retransmission stays compiled out until ROUTE_ACK is end-to-end. */
+    /* Bounded retransmission queue (ADAPTX_RETX_MAX=1 keeps ESP32 RAM small). */
     adaptx_pending_packet_t  pending[ADAPTX_RETX_MAX];
     uint8_t                 pending_count;
 #endif
@@ -153,6 +153,7 @@ struct adaptx_node {
     uint64_t                    dedup_hashes[ADAPTX_ROUTE_DEDUP_SLOTS];
     uint8_t                     dedup_head;
     uint32_t                    dedup_drops;
+    uint32_t                    route_msg_seq; /* monotonic non-zero ROUTE msg_id counter */
     /* v11: Standalone constant-time X25519 keypair (65B) & active lookup state */
     uint8_t                     x25519_priv[32];
     uint8_t                     x25519_pub[32];
@@ -739,6 +740,8 @@ adaptx_node_t* adaptx_create(adaptx_id_t node_id, uint8_t device_class) {
     /* v11: non-zero initial cookie_secret (upgraded via platform.random_bytes in set_platform) */
     node->cookie_secret = truncate_id(node->node_id) ^ 0xA5A55A5Au;
     if (node->cookie_secret == 0) node->cookie_secret = 0xC0FFEE42u;
+    node->route_msg_seq = node->cookie_secret ^ 0x5A3C9E17u;
+    if (node->route_msg_seq == 0) node->route_msg_seq = 1u;
 
     /* Socket layer: initialize static pool free list */
     node->sock_active = NULL;
@@ -775,6 +778,8 @@ void adaptx_node_set_platform(adaptx_node_t* node, const adaptx_platform_t* plat
             uint32_t s = ((uint32_t)r4[0] << 24) | ((uint32_t)r4[1] << 16) |
                          ((uint32_t)r4[2] << 8)  |  (uint32_t)r4[3];
             node->cookie_secret = s ? s : 0xC0FFEE42u;
+            node->route_msg_seq = s ^ 0x5A3C9E17u;
+            if (node->route_msg_seq == 0) node->route_msg_seq = 1u;
         }
         if (!node->x25519_ready) {
             (void)adaptx_node_x25519_init(node);
@@ -1915,9 +1920,9 @@ static int vnet_needs_recovery(const adaptx_node_t* node,
     return 0;
 }
 
-/* End-to-end envelope for application APP packets only. Routing/VNET control
- * payloads remain visible to intermediate nodes and are never encrypted here.
- * Wire format: "AXE1" || sender_holo(hi,lo; BE) || ChaCha20-Poly1305 payload. */
+/* Handle an incoming ROUTE packet. Transport security (Noise IK) is applied
+ * hop-by-hop on direct links; this core owns routing, optional NODE_ID/MSG_ID
+ * extensions, deduplication, and ROUTE_ACK generation. */
 static void handle_route(adaptx_node_t* node, const uint8_t* data, uint16_t len,
                           const uint8_t* from_addr, uint8_t addr_len, uint32_t now_ms) {
     adaptx_packet_header_t hdr;
@@ -1928,29 +1933,38 @@ static void handle_route(adaptx_node_t* node, const uint8_t* data, uint16_t len,
     uint16_t payload_len;
     if (adaptx_wire_read_route(data, len, &final_dst_holo, &payload, &payload_len) < 0) return;
 
-
-    /* NODE_ID routing correction (v8.1):
-     * If ADAPTX_PKT_FLAG_NODE_ID is set, first 8B of payload = dst_node_id (LE).
-     * Any node that knows the target's real HoloID can correct routing on-the-fly. */
+    /* Optional extensions immediately after final_dst_holo(16B):
+     *   [0x40 NODE_ID] dst_node_id (8B LE)
+     *   [0x04 MSG_ID]  msg_id      (4B LE) */
     uint64_t dst_node_id = 0;
+    uint32_t msg_id = 0;
     const uint8_t* real_payload = payload;
     uint16_t real_payload_len = payload_len;
-    if ((hdr.flags & ADAPTX_PKT_FLAG_NODE_ID) && payload_len >= 8) {
-        dst_node_id = (uint64_t)payload[0] | ((uint64_t)payload[1] << 8) |
-                      ((uint64_t)payload[2] << 16) | ((uint64_t)payload[3] << 24) |
-                      ((uint64_t)payload[4] << 32) | ((uint64_t)payload[5] << 40) |
-                      ((uint64_t)payload[6] << 48) | ((uint64_t)payload[7] << 56);
-        real_payload = payload + 8;
-        real_payload_len = payload_len - 8;
+    if (hdr.flags & ADAPTX_PKT_FLAG_NODE_ID) {
+        if (real_payload_len < 8) return;
+        dst_node_id = (uint64_t)real_payload[0] | ((uint64_t)real_payload[1] << 8) |
+                      ((uint64_t)real_payload[2] << 16) | ((uint64_t)real_payload[3] << 24) |
+                      ((uint64_t)real_payload[4] << 32) | ((uint64_t)real_payload[5] << 40) |
+                      ((uint64_t)real_payload[6] << 48) | ((uint64_t)real_payload[7] << 56);
+        real_payload += 8;
+        real_payload_len = (uint16_t)(real_payload_len - 8);
 
         /* Check if we have an updated HoloID for this NodeID in our node_map */
         if (dst_node_id != 0) {
             adaptx_holo_t corrected_holo;
             if (adaptx_node_map_lookup(node, dst_node_id, &corrected_holo)) {
-                /* We know the real HoloID — correct the routing target */
                 final_dst_holo = corrected_holo;
             }
         }
+    }
+    if (hdr.flags & ADAPTX_PKT_FLAG_MSG_ID) {
+        if (real_payload_len < 4) return;
+        msg_id = (uint32_t)real_payload[0]
+               | ((uint32_t)real_payload[1] << 8)
+               | ((uint32_t)real_payload[2] << 16)
+               | ((uint32_t)real_payload[3] << 24);
+        real_payload += 4;
+        real_payload_len = (uint16_t)(real_payload_len - 4);
     }
 
     /* Is this packet for us? Check both HoloID match AND NodeID match. */
@@ -1958,28 +1972,38 @@ static void handle_route(adaptx_node_t* node, const uint8_t* data, uint16_t len,
                  (dst_node_id != 0 && dst_node_id == node->node_id.lo);
 
     if (for_us) {
-        /* Strip dst_node_id prefix if present before delivering */
+        /* Strip extension prefixes before delivering */
         payload     = real_payload;
         payload_len = real_payload_len;
     }
 
-    /* Is this packet for us? Exact match on HoloID. */
     if (for_us) {
-        /* Send ROUTE_ACK only after required E2E authentication succeeds. */
+        /* Echo msg_id in ROUTE_ACK so sender clears the exact pending entry. */
         uint8_t ack[ADAPTX_MAX_PACKET];
-        int32_t ack_len = adaptx_wire_write_route_ack(ack, sizeof(ack),
+        int32_t ack_len = adaptx_wire_write_route_ack_ex(ack, sizeof(ack),
                                     truncate_id(node->node_id), hdr.src_id,
-                                    node->holo_id);
+                                    node->holo_id, msg_id);
         if (ack_len > 0) {
             outbox_push_prio(node, from_addr, addr_len, ack, (uint16_t)ack_len);
         }
 
-        /* v10b: Deduplicate retried ROUTE packets (64B FNV-1a ring) AFTER sending ACK */
-        if (payload_len > 0) {
-            uint64_t dhash = 14695981039346656037ULL ^ (uint64_t)hdr.src_id;
-            for (uint16_t di = 0; di < payload_len; di++) {
-                dhash ^= (uint64_t)payload[di];
+        /* Deduplicate retried ROUTE packets (64B ring) AFTER sending ACK.
+         * With MSG_ID: hash (0xA1, src_id, msg_id) so identical consecutive
+         * messages are delivered while retransmits drop cleanly.
+         * Without MSG_ID (legacy peer): fall back to (src_id, payload) hash. */
+        if (msg_id != 0u || payload_len > 0) {
+            uint64_t dhash;
+            if (msg_id != 0u) {
+                dhash = 14695981039346656037ULL ^ 0xA100000000000000ULL ^ (uint64_t)hdr.src_id;
                 dhash *= 1099511628211ULL;
+                dhash ^= (uint64_t)msg_id;
+                dhash *= 1099511628211ULL;
+            } else {
+                dhash = 14695981039346656037ULL ^ (uint64_t)hdr.src_id;
+                for (uint16_t di = 0; di < payload_len; di++) {
+                    dhash ^= (uint64_t)payload[di];
+                    dhash *= 1099511628211ULL;
+                }
             }
             if (dhash == 0) dhash = 1;
             uint8_t dup = 0;
@@ -2161,11 +2185,11 @@ static void handle_route(adaptx_node_t* node, const uint8_t* data, uint16_t len,
                                from_addr, addr_len);
             return;
         }
-            if (try_handle_vnet_payload(node, payload, payload_len, from_addr, addr_len, now_ms, 1, 0)) {
+            if (try_handle_vnet_payload(node, real_payload, real_payload_len, from_addr, addr_len, now_ms, 1, 0)) {
                 /* Recursive-DHT recovery: a VNET packet for an unknown/inactive
                  * slot had no anchor duty here — escape-relay toward the target
                  * instead of dying at this local minimum. */
-                if (vnet_needs_recovery(node, payload, payload_len)) {
+                if (vnet_needs_recovery(node, real_payload, real_payload_len)) {
                     route_escape_relay(node, data, len, &hdr, final_dst_holo,
                                        dst_node_id, from_addr, addr_len);
                 }
@@ -2173,7 +2197,7 @@ static void handle_route(adaptx_node_t* node, const uint8_t* data, uint16_t len,
             }
         {
             const uint8_t* app_payload2 = NULL; uint16_t app_len2 = 0;
-            if (adaptx_wire_read_app(payload, payload_len, &app_payload2, &app_len2) == 0) {
+            if (adaptx_wire_read_app(real_payload, real_payload_len, &app_payload2, &app_len2) == 0) {
                 if (inbox_push(node, from_addr, addr_len, app_payload2, app_len2))
                     node->stats.routes_success++;
                 else
@@ -2222,9 +2246,9 @@ static void handle_route(adaptx_node_t* node, const uint8_t* data, uint16_t len,
                 node->stats.routes_failed++;
                 return;
             }
-            if (try_handle_vnet_payload(node, payload, payload_len, from_addr, addr_len, now_ms, 1, 0)) {
+            if (try_handle_vnet_payload(node, real_payload, real_payload_len, from_addr, addr_len, now_ms, 1, 0)) {
                 /* Same recovery as the greedy-terminus path above. */
-                if (vnet_needs_recovery(node, payload, payload_len)) {
+                if (vnet_needs_recovery(node, real_payload, real_payload_len)) {
                     route_escape_relay(node, data, len, &hdr, final_dst_holo,
                                        dst_node_id, from_addr, addr_len);
                 }
@@ -2232,7 +2256,7 @@ static void handle_route(adaptx_node_t* node, const uint8_t* data, uint16_t len,
             }
             {
                 const uint8_t* app_payload3 = NULL; uint16_t app_len3 = 0;
-                if (adaptx_wire_read_app(payload, payload_len, &app_payload3, &app_len3) == 0) {
+                if (adaptx_wire_read_app(real_payload, real_payload_len, &app_payload3, &app_len3) == 0) {
                     if (inbox_push(node, from_addr, addr_len, app_payload3, app_len3))
                         node->stats.routes_success++;
                     else
@@ -2350,9 +2374,11 @@ void adaptx_on_receive(adaptx_node_t* node,
             /* Remove from pending queue - delivery confirmed */
             adaptx_packet_header_t ahdr;
             adaptx_holo_t ack_dst;
+            uint32_t ack_msg_id = 0;
             if (adaptx_wire_read_header(data, len, &ahdr) >= 0 &&
-                adaptx_wire_read_route_ack_dst(data, len, &ack_dst) >= 0) {
-                pending_remove(node, ack_dst);
+                adaptx_wire_read_route_ack_dst(data, len, &ack_dst) >= 0 &&
+                adaptx_wire_read_route_ack_msg_id(data, len, &ack_msg_id) >= 0) {
+                pending_remove(node, ack_dst, ack_msg_id);
                 /* v10b: forward ROUTE_ACK back along path when addressed to another node */
                 uint32_t my_trunc = truncate_id(node->node_id);
                 if (ahdr.dst_id != 0 && ahdr.dst_id != my_trunc && ahdr.ttl > 1) {
@@ -3775,32 +3801,45 @@ void adaptx_tick(adaptx_node_t* node, uint32_t now_ms) {
  * Send — route a message to destination
  * ═══════════════════════════════════════════ */
 
+static uint32_t next_route_msg_id(adaptx_node_t* node) {
+    uint32_t id = ++node->route_msg_seq;
+    if (id == 0u) id = ++node->route_msg_seq;
+    return id;
+}
+
 bool adaptx_send(adaptx_node_t* node,
                   adaptx_holo_t dest_holo,
                   const uint8_t* payload, uint16_t payload_len,
                   uint32_t now_ms) {
     if (!node || (!payload && payload_len)) return false;
     if (node->state < ADAPTX_STATE_ONLINE && node->neighbors.count == 0) return false;
-    if (payload_len > ADAPTX_MAX_PACKET - 20) return false; /* header + route header */
+    if (payload_len > ADAPTX_MAX_PACKET - ADAPTX_HEADER_SIZE - 16 - 4) return false;
 
-    /* Build ROUTE packet */
+    /* Build ROUTE packet in-place: header(20) + dst_holo(16) + msg_id(4) + payload */
     uint8_t buf[ADAPTX_MAX_PACKET];
-
-    int32_t pkt_len = adaptx_wire_write_route(buf, sizeof(buf),
+    int32_t hdr_len = adaptx_wire_write_route(buf, sizeof(buf),
                         truncate_id(node->node_id),
                         adaptx_holo_truncate32(dest_holo),
                         ADAPTX_MAX_TTL, 0,
-                        dest_holo, payload, payload_len);
-    if (pkt_len < 0) return false;
+                        dest_holo, NULL, 0);
+    if (hdr_len < 0 || (uint32_t)hdr_len + 4u + payload_len > sizeof(buf)) return false;
+    uint32_t msg_id = next_route_msg_id(node);
+    buf[1] |= ADAPTX_PKT_FLAG_MSG_ID;
+    buf[hdr_len + 0] = (uint8_t)(msg_id & 0xFFu);
+    buf[hdr_len + 1] = (uint8_t)((msg_id >> 8) & 0xFFu);
+    buf[hdr_len + 2] = (uint8_t)((msg_id >> 16) & 0xFFu);
+    buf[hdr_len + 3] = (uint8_t)((msg_id >> 24) & 0xFFu);
+    if (payload_len > 0) memcpy(buf + hdr_len + 4, payload, payload_len);
+    uint16_t pkt_len = (uint16_t)((uint16_t)hdr_len + 4u + payload_len);
 
     /* v11/v12: Dual-stack fast-path check in 8-slot Direct Shortcut Cache (1-hop) */
     {
         uint8_t sc_addr[ADAPTX_ADDR_SIZE];
         uint8_t sc_len = 0;
         if (adaptx_shortcut_get_ex(&node->shortcuts, dest_holo, uptime_sec(node, now_ms), sc_addr, &sc_len) >= 0) {
-            if (outbox_push(node, sc_addr, sc_len, buf, (uint16_t)pkt_len)) {
+            if (outbox_push(node, sc_addr, sc_len, buf, pkt_len)) {
                 pending_add(node, dest_holo, sc_addr, sc_len,
-                            buf, (uint16_t)pkt_len, now_ms);
+                            buf, pkt_len, msg_id, now_ms);
                 return true;
             }
         }
@@ -3829,7 +3868,7 @@ bool adaptx_send(adaptx_node_t* node,
      * If chosen hop has no known address (learned via FIND_NODE_RSP without direct contact),
      * fall back to any neighbor with known address that is closer to dest than us. */
     if (node->nb_addr_lens[idx] > 0) {
-        if (!outbox_push(node, node->nb_addrs[idx], node->nb_addr_lens[idx], buf, (uint16_t)pkt_len)) {
+        if (!outbox_push(node, node->nb_addrs[idx], node->nb_addr_lens[idx], buf, pkt_len)) {
             node->stats.outbox_blocked++;
             node->stats.routes_failed++;
             return false;
@@ -3837,7 +3876,7 @@ bool adaptx_send(adaptx_node_t* node,
         /* Track for retransmission */
         pending_add(node, dest_holo,
                     node->nb_addrs[idx], node->nb_addr_lens[idx],
-                    buf, (uint16_t)pkt_len, now_ms);
+                    buf, pkt_len, msg_id, now_ms);
         return true;
     }
 
@@ -3859,7 +3898,7 @@ bool adaptx_send(adaptx_node_t* node,
         }
         if (best_fb >= 0) {
             if (!outbox_push(node, node->nb_addrs[best_fb], node->nb_addr_lens[best_fb],
-                             buf, (uint16_t)pkt_len)) {
+                             buf, pkt_len)) {
                 node->stats.outbox_blocked++;
                 node->stats.routes_failed++;
                 return false;
@@ -3867,7 +3906,7 @@ bool adaptx_send(adaptx_node_t* node,
             /* Track for retransmission */
             pending_add(node, dest_holo,
                         node->nb_addrs[best_fb], node->nb_addr_lens[best_fb],
-                        buf, (uint16_t)pkt_len, now_ms);
+                        buf, pkt_len, msg_id, now_ms);
             return true;
         }
     }
@@ -3911,36 +3950,30 @@ int32_t adaptx_send_by_node_id(adaptx_node_t* node,
         dst_holo = cached_holo;
     }
 
-    /* Step 3: keep the NodeID prefix clear for intermediate routing.
+    /* Step 3: build ROUTE packet in a single stack buffer (saves 512B stack on ESP32):
+     * header(20) + dst_holo(16) + dst_node_id(8 LE) + msg_id(4 LE) + payload.
      * Direct-neighbor UDP transport applies Noise IK before socket transmission. */
-    uint16_t total_payload_len = (uint16_t)(8 + payload_len);
-    if (total_payload_len > ADAPTX_MAX_PACKET - ADAPTX_HEADER_SIZE - 16) return 0;
+    if (payload_len > ADAPTX_MAX_PACKET - ADAPTX_HEADER_SIZE - 16 - 12) return 0;
 
-    /* Build combined payload: node_id_prefix(8B LE) + wrapped payload */
-    uint8_t combined_buf[ADAPTX_MAX_PACKET];
-    combined_buf[0] = (uint8_t)(dst_node_id_lo);
-    combined_buf[1] = (uint8_t)(dst_node_id_lo >> 8);
-    combined_buf[2] = (uint8_t)(dst_node_id_lo >> 16);
-    combined_buf[3] = (uint8_t)(dst_node_id_lo >> 24);
-    combined_buf[4] = (uint8_t)(dst_node_id_lo >> 32);
-    combined_buf[5] = (uint8_t)(dst_node_id_lo >> 40);
-    combined_buf[6] = (uint8_t)(dst_node_id_lo >> 48);
-    combined_buf[7] = (uint8_t)(dst_node_id_lo >> 56);
-    for (uint16_t i = 0; i < payload_len; i++)
-        combined_buf[8 + i] = payload[i];
-
-    /* Step 4: build ROUTE packet + reuse standard routing (same as adaptx_send). */
     uint8_t pkt_buf[ADAPTX_MAX_PACKET];
-    int32_t pkt_len = adaptx_wire_write_route(pkt_buf, (uint16_t)sizeof(pkt_buf),
+    int32_t hdr_len = adaptx_wire_write_route(pkt_buf, (uint16_t)sizeof(pkt_buf),
                             truncate_id(node->node_id),
                             adaptx_holo_truncate32(dst_holo),
                             ADAPTX_MAX_TTL, 0,
-                            dst_holo,
-                            combined_buf, total_payload_len);
-    if (pkt_len < 0) return 0;
+                            dst_holo, NULL, 0);
+    if (hdr_len < 0 || (uint32_t)hdr_len + 12u + payload_len > sizeof(pkt_buf)) return 0;
 
-    /* Patch NODE_ID flag into header byte 1 (flags field) */
-    pkt_buf[1] |= ADAPTX_PKT_FLAG_NODE_ID;
+    uint32_t msg_id = next_route_msg_id(node);
+    pkt_buf[1] |= (uint8_t)(ADAPTX_PKT_FLAG_NODE_ID | ADAPTX_PKT_FLAG_MSG_ID);
+    for (uint8_t b = 0; b < 8; b++)
+        pkt_buf[hdr_len + b] = (uint8_t)(dst_node_id_lo >> (b * 8));
+    pkt_buf[hdr_len + 8]  = (uint8_t)(msg_id & 0xFFu);
+    pkt_buf[hdr_len + 9]  = (uint8_t)((msg_id >> 8) & 0xFFu);
+    pkt_buf[hdr_len + 10] = (uint8_t)((msg_id >> 16) & 0xFFu);
+    pkt_buf[hdr_len + 11] = (uint8_t)((msg_id >> 24) & 0xFFu);
+    if (payload_len > 0)
+        memcpy(pkt_buf + hdr_len + 12, payload, payload_len);
+    uint16_t pkt_len = (uint16_t)((uint16_t)hdr_len + 12u + payload_len);
 
     /* Prefer an exact NodeID neighbor before geometric routing. This avoids
      * sending an already-known direct peer's APP packet through a different
@@ -3950,8 +3983,11 @@ int32_t adaptx_send_by_node_id(adaptx_node_t* node,
             node->neighbors.entries[ni].node_id_lo != dst_node_id_lo)
             continue;
         if (outbox_push_prio(node, node->nb_addrs[ni], node->nb_addr_lens[ni],
-                             pkt_buf, (uint16_t)pkt_len))
+                             pkt_buf, pkt_len)) {
+            pending_add(node, dst_holo, node->nb_addrs[ni], node->nb_addr_lens[ni],
+                        pkt_buf, pkt_len, msg_id, now_ms);
             return 1;
+        }
         node->stats.routes_failed++;
         return 0;
     }
@@ -3979,10 +4015,12 @@ int32_t adaptx_send_by_node_id(adaptx_node_t* node,
     /* Send via neighbor's address (same fallback behavior as adaptx_send) */
     if (node->nb_addr_lens[idx] > 0) {
         if (!outbox_push_prio(node, node->nb_addrs[idx], node->nb_addr_lens[idx],
-                              pkt_buf, (uint16_t)pkt_len)) {
+                              pkt_buf, pkt_len)) {
             node->stats.routes_failed++;
             return 0;
         }
+        pending_add(node, dst_holo, node->nb_addrs[idx], node->nb_addr_lens[idx],
+                    pkt_buf, pkt_len, msg_id, now_ms);
         return 1;
     }
 
@@ -4004,7 +4042,9 @@ int32_t adaptx_send_by_node_id(adaptx_node_t* node,
         }
         if (best_fb >= 0) {
             if (outbox_push_prio(node, node->nb_addrs[best_fb], node->nb_addr_lens[best_fb],
-                                  pkt_buf, (uint16_t)pkt_len)) {
+                                  pkt_buf, pkt_len)) {
+                pending_add(node, dst_holo, node->nb_addrs[best_fb], node->nb_addr_lens[best_fb],
+                            pkt_buf, pkt_len, msg_id, now_ms);
                 return 1;
             }
         }
@@ -4558,7 +4598,7 @@ static bool pending_add(adaptx_node_t* node,
                         adaptx_holo_t dst_holo,
                         const uint8_t* dst_addr, uint8_t dst_addr_len,
                         const uint8_t* data, uint16_t data_len,
-                        uint32_t now_ms) {
+                        uint32_t msg_id, uint32_t now_ms) {
 #if ADAPTX_RETX_MAX > 0
     if (node->pending_count >= ADAPTX_RETX_MAX) return false;
     for (uint8_t i = 0; i < ADAPTX_RETX_MAX; i++) {
@@ -4571,6 +4611,7 @@ static bool pending_add(adaptx_node_t* node,
             node->pending[i].data_len = data_len;
             node->pending[i].first_send_ms = now_ms;
             node->pending[i].last_send_ms = now_ms;
+            node->pending[i].msg_id = msg_id;
             node->pending[i].retries = 0;
             node->pending[i].active = 1;
             node->pending_count++;
@@ -4580,24 +4621,35 @@ static bool pending_add(adaptx_node_t* node,
     return false;
 #else
     (void)node; (void)dst_holo; (void)dst_addr; (void)dst_addr_len;
-    (void)data; (void)data_len; (void)now_ms;
+    (void)data; (void)data_len; (void)msg_id; (void)now_ms;
     return false;
 #endif
 }
 
-/* Remove packet from pending queue (acknowledged) */
-static void pending_remove(adaptx_node_t* node, adaptx_holo_t dst_holo) {
+/* Remove packet from pending queue (acknowledged).
+ * When msg_id != 0, match exact msg_id so stale ACKs cannot clear newer
+ * messages and Hilbert HoloID drift still acknowledges NODE_ID sends.
+ * When msg_id == 0 (legacy peer), fall back to dst_holo matching. */
+static void pending_remove(adaptx_node_t* node, adaptx_holo_t dst_holo, uint32_t msg_id) {
 #if ADAPTX_RETX_MAX > 0
     for (uint8_t i = 0; i < ADAPTX_RETX_MAX; i++) {
-        if (node->pending[i].active &&
-            ADAPTX_HOLO_EQ(node->pending[i].dst_holo, dst_holo)) {
-            node->pending[i].active = 0;
-            node->pending_count--;
-            return;
+        if (!node->pending[i].active) continue;
+        if (msg_id != 0u) {
+            if (node->pending[i].msg_id != msg_id) continue;
+            /* For HoloID routes, also require matching dst_holo. */
+            if (!(node->pending[i].data[1] & ADAPTX_PKT_FLAG_NODE_ID) &&
+                !ADAPTX_HOLO_EQ(node->pending[i].dst_holo, dst_holo))
+                continue;
+        } else if (!ADAPTX_HOLO_EQ(node->pending[i].dst_holo, dst_holo)) {
+            continue;
         }
+        node->pending[i].active = 0;
+        node->pending[i].msg_id = 0u;
+        node->pending_count--;
+        return;
     }
 #else
-    (void)node; (void)dst_holo;
+    (void)node; (void)dst_holo; (void)msg_id;
 #endif
 }
 
@@ -4633,15 +4685,34 @@ static void pending_tick(adaptx_node_t* node, uint32_t now_ms) {
             node->stats.retransmit_sent++;
             retry_count++;
 
-            /* Rebuild route: find next hop fresh (not cached in pending) */
+            /* Rebuild route: prefer exact NodeID neighbor for NODE_ID packets
+             * (matches adaptx_send_by_node_id and keeps the right per-hop Noise session). */
             adaptx_holo_t dst_holo = node->pending[i].dst_holo;
-            uint32_t target_ring = adaptx_ring_position(dst_holo);
-            adaptx_bloom_t visited_zero = {0};
-            int32_t result = adaptx_find_next_hop(&node->neighbors,
-                                                   node->holo_id, dst_holo,
-                                                   target_ring, visited_zero, 0);
-
-            int8_t new_idx = (result >= 0) ? (int8_t)(result & 0xFF) : -1;
+            uint64_t dst_node_id_lo = 0;
+            int8_t new_idx = -1;
+            if ((node->pending[i].data[1] & ADAPTX_PKT_FLAG_NODE_ID) &&
+                node->pending[i].data_len >= ADAPTX_HEADER_SIZE + 16 + 8) {
+                const uint8_t* nidp = node->pending[i].data + ADAPTX_HEADER_SIZE + 16;
+                for (uint8_t b = 0; b < 8; b++)
+                    dst_node_id_lo |= ((uint64_t)nidp[b] << (b * 8));
+                for (uint8_t ni = 0; ni < node->neighbors.count; ni++) {
+                    if (node->nb_addr_lens[ni] > 0 &&
+                        node->neighbors.entries[ni].node_id_lo == dst_node_id_lo) {
+                        new_idx = (int8_t)ni;
+                        break;
+                    }
+                }
+            }
+            if (new_idx < 0) {
+                uint32_t target_ring = (node->neighbors.ring_mode == 1 && dst_node_id_lo != 0)
+                                        ? adaptx_ring_position_from_node_id(dst_node_id_lo)
+                                        : adaptx_ring_position(dst_holo);
+                adaptx_bloom_t visited_zero = {0};
+                int32_t result = adaptx_find_next_hop(&node->neighbors,
+                                                       node->holo_id, dst_holo,
+                                                       target_ring, visited_zero, 0);
+                if (result >= 0) new_idx = (int8_t)(result & 0xFF);
+            }
             if (new_idx >= 0 && new_idx < (int8_t)node->neighbors.count &&
                 node->nb_addr_lens[new_idx] > 0) {
                 /* Update address for future retries */
@@ -4694,7 +4765,7 @@ bool adaptx_has_pending(const adaptx_node_t* node, adaptx_holo_t dst_holo) {
 
 /* Acknowledge successful delivery (called by ROUTE_ACK handler) */
 void adaptx_ack_packet(adaptx_node_t* node, adaptx_holo_t dst_holo) {
-    pending_remove(node, dst_holo);
+    pending_remove(node, dst_holo, 0u);
 }
 
 /* ═══════════════════════════════════════════

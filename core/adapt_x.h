@@ -47,6 +47,7 @@
 #define ADAPTX_PKT_FLAG_COMPACT_V6 0x08 /* v12: dual-stack compact FIND_NODE_RSP (25B v4 / 37B v6) */
 #define ADAPTX_PKT_FLAG_WITH_ADDRS 0x10 /* Address-bearing peer entries; layout is message-specific (NEIGHBORS/FIND_NODE_RSP) */
 #define ADAPTX_PKT_FLAG_COMPACT    0x20 /* v9c: 24B/peer compact FIND_NODE_RSP (20 peers in 501B) */
+#define ADAPTX_PKT_FLAG_MSG_ID     0x04 /* ROUTE/ROUTE_ACK: 4B LE msg_id (after dst_node_id if present) */
 
 /* === Device class capabilities === */
 /* Only Mobile/Desktop/Server (dc >= 2) advertise transit NAT relay by default.
@@ -396,6 +397,7 @@ typedef struct {
     uint16_t     data_len;
     uint32_t     first_send_ms;   /* Timestamp of first send */
     uint32_t     last_send_ms;    /* Timestamp of last send */
+    uint32_t     msg_id;          /* Per-message correlation ID (0 = legacy); fits in trailing padding */
     uint8_t      retries;         /* Number of retransmission attempts */
     uint8_t      active;          /* 1 = pending, 0 = free slot */
 } adaptx_pending_packet_t;
@@ -1442,9 +1444,17 @@ int32_t adaptx_wire_write_route_ack(uint8_t* buf, uint16_t buf_len,
                                     uint64_t src_id, uint64_t dst_id,
                                     adaptx_holo_t dst_holo);
 
+int32_t adaptx_wire_write_route_ack_ex(uint8_t* buf, uint16_t buf_len,
+                                       uint64_t src_id, uint64_t dst_id,
+                                       adaptx_holo_t dst_holo,
+                                       uint32_t msg_id);
+
 ADAPTX_EXPORT("adaptx_wire_read_route_ack_dst")
 int32_t adaptx_wire_read_route_ack_dst(const uint8_t* buf, uint16_t buf_len,
                                        adaptx_holo_t* dst_holo);
+
+int32_t adaptx_wire_read_route_ack_msg_id(const uint8_t* buf, uint16_t buf_len,
+                                          uint32_t* out_msg_id);
 
 /* ANCHOR_RSP */
 ADAPTX_EXPORT("adaptx_wire_write_anchor_rsp")

@@ -915,15 +915,15 @@ public sealed partial class AdaptXNode : IAsyncDisposable
                     appBuf, (ushort)appLen, NowMs());
         }
 
-        // The native core owns E2E wrapping/encryption for APP route packets.
+        // Direct-neighbor UDP hops are encrypted with Noise IK by the transport layer.
         if (sendOk > 0) FlushOutgoing();
         return Task.FromResult(sendOk > 0);
     }
 
     /// <summary>
     /// Send a message to a node identified by its stable NodeID.
-    /// The core builds the APP and ROUTE envelopes and performs E2E encryption
-    /// exactly once, consistently across native ESP32 and desktop/WASM nodes.
+    /// The core builds the APP and ROUTE envelopes with per-message IDs and bounded retry,
+    /// consistently across native ESP32 and desktop/WASM nodes. Transport applies hop-by-hop Noise IK.
     /// </summary>
     public async Task<bool> SendToNodeAsync(ulong targetNodeId, byte[] payload,
                                              CancellationToken ct = default)

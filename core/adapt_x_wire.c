@@ -465,15 +465,32 @@ int32_t adaptx_wire_read_route(const uint8_t* buf, uint16_t buf_len,
  * ROUTE_ACK (header + 16B dst_holo) — acknowledges delivery
  * ═══════════════════════════════════════════ */
 
+int32_t adaptx_wire_write_route_ack_ex(uint8_t* buf, uint16_t buf_len,
+                                       uint64_t src_id, uint64_t dst_id,
+                                       adaptx_holo_t dst_holo,
+                                       uint32_t msg_id) {
+    uint8_t flags = (msg_id != 0u) ? ADAPTX_PKT_FLAG_MSG_ID : 0u;
+    uint16_t extra = (msg_id != 0u) ? 20u : 16u;
+    int32_t off = adaptx_wire_write_header(buf, buf_len,
+                    ADAPTX_MSG_ROUTE_ACK, flags, ADAPTX_MAX_TTL, 0, src_id, dst_id);
+    if (off < 0 || buf_len < (uint16_t)(off + extra)) return -1;
+
+    write_u128(buf + off, dst_holo);
+    off += 16;
+    if (msg_id != 0u) {
+        buf[off + 0] = (uint8_t)(msg_id & 0xFFu);
+        buf[off + 1] = (uint8_t)((msg_id >> 8) & 0xFFu);
+        buf[off + 2] = (uint8_t)((msg_id >> 16) & 0xFFu);
+        buf[off + 3] = (uint8_t)((msg_id >> 24) & 0xFFu);
+        off += 4;
+    }
+    return off;
+}
+
 int32_t adaptx_wire_write_route_ack(uint8_t* buf, uint16_t buf_len,
                                      uint64_t src_id, uint64_t dst_id,
                                      adaptx_holo_t dst_holo) {
-    int32_t off = adaptx_wire_write_header(buf, buf_len,
-                    ADAPTX_MSG_ROUTE_ACK, 0, ADAPTX_MAX_TTL, 0, src_id, dst_id);
-    if (off < 0 || buf_len < (uint16_t)(off + 16)) return -1;
-
-    write_u128(buf + off, dst_holo);
-    return off + 16;
+    return adaptx_wire_write_route_ack_ex(buf, buf_len, src_id, dst_id, dst_holo, 0u);
 }
 
 int32_t adaptx_wire_read_route_ack_dst(const uint8_t* buf, uint16_t buf_len,
@@ -484,6 +501,24 @@ int32_t adaptx_wire_read_route_ack_dst(const uint8_t* buf, uint16_t buf_len,
     int off = ADAPTX_HEADER_SIZE;
     *dst_holo = read_u128(buf + off);
     return off;
+}
+
+int32_t adaptx_wire_read_route_ack_msg_id(const uint8_t* buf, uint16_t buf_len,
+                                          uint32_t* out_msg_id) {
+    if (!buf || buf_len < ADAPTX_HEADER_SIZE + 16 || buf[0] != ADAPTX_MSG_ROUTE_ACK) return -1;
+    if (!(buf[1] & ADAPTX_PKT_FLAG_MSG_ID)) {
+        if (out_msg_id) *out_msg_id = 0u;
+        return 0;
+    }
+    if (buf_len < ADAPTX_HEADER_SIZE + 20) return -1;
+    int off = ADAPTX_HEADER_SIZE + 16;
+    if (out_msg_id) {
+        *out_msg_id = (uint32_t)buf[off + 0]
+                    | ((uint32_t)buf[off + 1] << 8)
+                    | ((uint32_t)buf[off + 2] << 16)
+                    | ((uint32_t)buf[off + 3] << 24);
+    }
+    return 4;
 }
 
 /* ═══════════════════════════════════════════
