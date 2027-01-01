@@ -29,10 +29,12 @@ int adaptx_noise_peer_table_release(adaptx_noise_peer_table_t *table,
                                     uint32_t slot);
 
 /* One table per WASM module instance; native adapters should own an explicit table. */
+#ifndef ADAPTX_PLATFORM_ESP32
 void adaptx_noise_peer_table_default_init(void);
 int adaptx_noise_peer_table_default_acquire(uint64_t now_ms, uint32_t protected_mask);
 int adaptx_noise_peer_table_default_touch(uint32_t slot, uint64_t now_ms);
 int adaptx_noise_peer_table_default_release(uint32_t slot);
+#endif /* !ADAPTX_PLATFORM_ESP32 */
 
 #ifdef __cplusplus
 }

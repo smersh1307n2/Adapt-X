@@ -114,6 +114,7 @@ int32_t adaptx_noise_session_responder_allowed(adaptx_noise_session_t *session,
 uint32_t adaptx_noise_session_maintenance(adaptx_noise_session_t *session,
                                           uint64_t now_ms,
                                           int32_t remote_key_known);
+int32_t adaptx_noise_session_is_active(const adaptx_noise_session_t *session);
 int32_t adaptx_noise_session_is_initiator_pending(const adaptx_noise_session_t *session);
 int32_t adaptx_noise_session_is_restart_pending(const adaptx_noise_session_t *session);
 void adaptx_noise_session_clear_restart(adaptx_noise_session_t *session);
@@ -129,6 +130,7 @@ uint16_t adaptx_noise_session_copy_cached_message2(const adaptx_noise_session_t 
 
 /* Fixed-slot adapter API for runtimes (e.g. WASM/.NET) that cannot retain
  * native pointers between calls. Slots are isolated per core instance. */
+#ifndef ADAPTX_PLATFORM_ESP32
 #define ADAPTX_NOISE_SESSION_SLOT_COUNT 8u
 int adaptx_noise_session_slot_init(uint32_t slot);
 int adaptx_noise_session_slot_deactivate(uint32_t slot);
@@ -169,8 +171,10 @@ int adaptx_noise_session_slot_set_pending_message1(uint32_t slot,
     const uint8_t *message1, uint16_t message1_len);
 uint16_t adaptx_noise_session_slot_copy_pending_message1(uint32_t slot,
     uint8_t *out, uint16_t out_capacity);
+int adaptx_noise_session_slot_is_active(uint32_t slot);
 int adaptx_noise_session_slot_replay_allowed(uint32_t slot, uint64_t sequence);
 int adaptx_noise_session_slot_replay_commit(uint32_t slot, uint64_t sequence);
+#endif /* !ADAPTX_PLATFORM_ESP32 */
 
 #ifdef __cplusplus
 }

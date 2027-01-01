@@ -108,6 +108,7 @@ int main(void) {
     assert(adaptx_noise_session_slot_init(1));
     assert(adaptx_noise_session_slot_next_tx(0) == 0);
     assert(adaptx_noise_session_slot_commit(0));
+    assert(adaptx_noise_session_slot_is_active(0));
     assert(adaptx_noise_session_slot_commit(1));
     assert(adaptx_noise_session_slot_next_tx(0) == 1);
     assert(adaptx_noise_session_slot_next_tx(1) == 1);
@@ -116,6 +117,7 @@ int main(void) {
     assert(!adaptx_noise_session_slot_replay_allowed(0, 7));
     assert(adaptx_noise_session_slot_replay_allowed(1, 7));
     assert(adaptx_noise_session_slot_deactivate(0));
+    assert(!adaptx_noise_session_slot_is_active(0));
     assert(adaptx_noise_session_slot_next_tx(0) == 0);
     assert(!adaptx_noise_session_slot_init(ADAPTX_NOISE_SESSION_SLOT_COUNT));
 
@@ -181,7 +183,7 @@ int main(void) {
     assert(adaptx_noise_session_maintenance(&s, 22000, 1) == ADAPTX_NOISE_MAINT_CANCEL_REKEY);
     adaptx_noise_session_clear_restart(&s);
     assert(adaptx_noise_session_pending_remote_boot_nonce(&s) == 0);
-    assert(s.active == 1);
+    assert(adaptx_noise_session_is_active(&s) == 1);
     /* The common session enforces immutable NodeID -> static-key binding. */
     {
         uint8_t key_a[32], key_b[32];

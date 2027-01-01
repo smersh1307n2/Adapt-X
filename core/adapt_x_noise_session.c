@@ -308,6 +308,9 @@ uint32_t adaptx_noise_session_maintenance(adaptx_noise_session_t *s,
     return 0;
 }
 
+int32_t adaptx_noise_session_is_active(const adaptx_noise_session_t *s) {
+    return s && s->active;
+}
 int32_t adaptx_noise_session_is_initiator_pending(const adaptx_noise_session_t *s) {
     return s && s->initiator_pending;
 }
@@ -354,6 +357,7 @@ uint16_t adaptx_noise_session_copy_cached_message2(const adaptx_noise_session_t 
     return s->cached_m2_len;
 }
 
+#ifndef ADAPTX_PLATFORM_ESP32
 static adaptx_noise_session_t g_noise_session_slots[ADAPTX_NOISE_SESSION_SLOT_COUNT];
 static uint8_t g_noise_session_slot_initialized[ADAPTX_NOISE_SESSION_SLOT_COUNT];
 
@@ -500,3 +504,8 @@ uint16_t adaptx_noise_session_slot_copy_pending_message1(uint32_t slot,
     return slot < ADAPTX_NOISE_SESSION_SLOT_COUNT && g_noise_session_slot_initialized[slot] ?
         adaptx_noise_session_copy_pending_message1(&g_noise_session_slots[slot], out, out_capacity) : 0;
 }
+int adaptx_noise_session_slot_is_active(uint32_t slot) {
+    return slot < ADAPTX_NOISE_SESSION_SLOT_COUNT && g_noise_session_slot_initialized[slot] &&
+           adaptx_noise_session_is_active(&g_noise_session_slots[slot]);
+}
+#endif /* !ADAPTX_PLATFORM_ESP32 */

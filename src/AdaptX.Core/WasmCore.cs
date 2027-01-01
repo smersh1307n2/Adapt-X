@@ -952,7 +952,17 @@ public sealed class WasmCore : IDisposable
     public int X25519Public(int privateKeyPtr, int publicKeyPtr)
         => (int)Fn("adaptx_x25519_public").Invoke(publicKeyPtr, privateKeyPtr)!;
 
+    private int NoiseSessionScratch(int requiredBytes)
+    {
+        int bufSize = WireGetBufSize();
+        if (bufSize < 2048 || requiredBytes <= 0 || requiredBytes > 1928)
+            throw new InvalidOperationException(
+                $"WASM wire buffer is too small for Noise session scratch (size={bufSize}, need={requiredBytes}).");
+        return WireGetBuf() + bufSize - 2048;
+    }
     public void NoiseSessionInit(int slot) => Fn("adaptx_noise_session_slot_init").Invoke(slot);
+    public bool NoiseSessionIsActive(int slot)
+        => (int)Fn("adaptx_noise_session_slot_is_active").Invoke(slot)! != 0;
     public void NoisePeerTableInit() => Fn("adaptx_noise_peer_table_default_init").Invoke();
     public int NoisePeerTableAcquire(ulong nowMs, uint protectedMask)
         => (int)Fn("adaptx_noise_peer_table_default_acquire").Invoke(unchecked((long)nowMs), (int)protectedMask)!;
@@ -963,7 +973,7 @@ public sealed class WasmCore : IDisposable
     {
         if (remoteNodeId == 0 || remoteStaticPublic.Length != 32)
             throw new ArgumentOutOfRangeException(nameof(remoteStaticPublic));
-        int buffer = WireGetBuf() + 1024;
+        int buffer = NoiseSessionScratch(32);
         WriteBytes(buffer, remoteStaticPublic);
         return (int)Fn("adaptx_noise_session_slot_set_remote_identity").Invoke(
             slot, unchecked((long)remoteNodeId), buffer)! != 0;
@@ -982,26 +992,26 @@ public sealed class WasmCore : IDisposable
         => Fn("adaptx_noise_session_slot_set_pending_remote_boot_nonce").Invoke(slot, unchecked((long)nonce));
     public byte[]? NoiseSessionGetRemoteStaticPublic(int slot)
     {
-        int buffer = WireGetBuf() + 1024;
+        int buffer = NoiseSessionScratch(32);
         int result = (int)Fn("adaptx_noise_session_slot_copy_remote_static_public").Invoke(slot, buffer)!;
         return result != 0 ? ReadBytes(buffer, 32) : null;
     }
     public bool NoiseSessionStageKeys(int slot, byte[] tx, byte[] rx)
     {
         if (tx.Length != 32 || rx.Length != 32) throw new ArgumentOutOfRangeException(nameof(tx));
-        int txPtr = WireGetBuf() + 1024;
+        int txPtr = NoiseSessionScratch(64);
         int rxPtr = txPtr + 32;
         WriteBytes(txPtr, tx); WriteBytes(rxPtr, rx);
         return (int)Fn("adaptx_noise_session_slot_stage_keys").Invoke(slot, txPtr, rxPtr)! != 0;
     }
     public byte[]? NoiseSessionGetTxKey(int slot)
     {
-        int ptr = WireGetBuf() + 1024;
+        int ptr = NoiseSessionScratch(32);
         return (int)Fn("adaptx_noise_session_slot_copy_tx_key").Invoke(slot, ptr)! != 0 ? ReadBytes(ptr, 32) : null;
     }
     public byte[]? NoiseSessionGetRxKey(int slot)
     {
-        int ptr = WireGetBuf() + 1024;
+        int ptr = NoiseSessionScratch(32);
         return (int)Fn("adaptx_noise_session_slot_copy_rx_key").Invoke(slot, ptr)! != 0 ? ReadBytes(ptr, 32) : null;
     }
     public void NoiseSessionCommit(int slot) => Fn("adaptx_noise_session_slot_commit").Invoke(slot);
@@ -1043,9 +1053,7 @@ public sealed class WasmCore : IDisposable
     {
         if (message1.Length is 0 or > 128)
             throw new ArgumentOutOfRangeException(nameof(message1), "Noise M1 length is invalid.");
-        int buffer = WireGetBuf() + 1024;
-        if (buffer + 128 > WireGetBuf() + WireGetBufSize())
-            throw new InvalidOperationException("WASM wire buffer is too small for pending Noise M1.");
+        int buffer = NoiseSessionScratch(128);
         WriteBytes(buffer, message1);
         int result = (int)Fn("adaptx_noise_session_slot_set_pending_message1").Invoke(
             slot, buffer, message1.Length)!;
@@ -1053,9 +1061,7 @@ public sealed class WasmCore : IDisposable
     }
     public byte[]? NoiseSessionGetPendingMessage1(int slot)
     {
-        int buffer = WireGetBuf() + 1024;
-        if (buffer + 128 > WireGetBuf() + WireGetBufSize())
-            throw new InvalidOperationException("WASM wire buffer is too small for pending Noise M1.");
+        int buffer = NoiseSessionScratch(128);
         int length = (int)Fn("adaptx_noise_session_slot_copy_pending_message1").Invoke(
             slot, buffer, 128)!;
         return length is > 0 and <= 128 ? ReadBytes(buffer, length) : null;
@@ -1065,9 +1071,7 @@ public sealed class WasmCore : IDisposable
     {
         if (message1.Length is 0 or > 128 || message2.Length is 0 or > 524)
             throw new ArgumentOutOfRangeException(nameof(message1), "Noise responder cache packet length is invalid.");
-        int buffer = WireGetBuf() + 1024;
-        if (buffer + 128 + 524 > WireGetBuf() + WireGetBufSize())
-            throw new InvalidOperationException("WASM wire buffer is too small for Noise responder cache.");
+        int buffer = NoiseSessionScratch(128 + 524);
         WriteBytes(buffer, message1);
         WriteBytes(buffer + 128, message2);
         int result = (int)Fn("adaptx_noise_session_slot_cache_responder_messages").Invoke(
@@ -1078,9 +1082,7 @@ public sealed class WasmCore : IDisposable
     public byte[]? NoiseSessionGetCachedResponderMessage2(int slot, byte[] message1)
     {
         if (message1.Length is 0 or > 128) return null;
-        int buffer = WireGetBuf() + 1024;
-        if (buffer + 128 + 524 > WireGetBuf() + WireGetBufSize())
-            throw new InvalidOperationException("WASM wire buffer is too small for Noise responder cache.");
+        int buffer = NoiseSessionScratch(128 + 524);
         WriteBytes(buffer, message1);
         int length = (int)Fn("adaptx_noise_session_slot_copy_cached_message2").Invoke(
             slot, buffer, message1.Length, buffer + 128, 524)!;

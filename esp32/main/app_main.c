@@ -706,7 +706,8 @@ static int noise_handle_control(int sock, bool sock_is_v6, uint64_t node_id,
         /* Always answer a peer HELLO. Our first HELLO may have been lost or
          * may have gone through a different NAT-mapped endpoint. */
         uint64_t hello_now_ms = (uint64_t)(esp_timer_get_time() / 1000LL);
-        if (adaptx_noise_session_hello_due(&p->session, hello_now_ms, 1000u)) {
+        if ((!p->session.active || p->session.pending_remote_boot_nonce != 0) &&
+            adaptx_noise_session_hello_due(&p->session, hello_now_ms, 1000u)) {
             uint8_t hello[ADAPTX_NOISE_HELLO_SIZE] = {'A','X','H','1'};
             noise_write_u64le(hello + 4, node_id);
             noise_write_u64le(hello + 12, s_noise_boot_nonce);
@@ -752,20 +753,21 @@ static int noise_handle_control(int sock, bool sock_is_v6, uint64_t node_id,
         uint8_t peer_payload[ADAPTX_MAX_PACKET], tx[32], rx[32], hash[32];
         uint16_t peer_payload_len = 0;
         if (platform->random_bytes(ephemeral, sizeof(ephemeral), platform->ctx) != 32) return 1;
-        adaptx_noise_ik_state_t *state = (adaptx_noise_ik_state_t *)(void *)
-            adaptx_noise_session_handshake_state_ptr(&p->session);
-        adaptx_noise_session_clear_handshake_state(&p->session);
-        int32_t n = adaptx_noise_ik_responder_respond(state,
+        /* Use local stack state so an incoming AXM1 never wipes or overwrites
+         * a live initiator handshake stored in p->session. */
+        adaptx_noise_ik_state_t responder_state;
+        memset(&responder_state, 0, sizeof(responder_state));
+        int32_t n = adaptx_noise_ik_responder_respond(&responder_state,
             s_noise_static_private, s_noise_static_public, ephemeral,
             packet + 12, (uint16_t)(packet_len - 12), NULL, 0,
             m2, sizeof(m2), peer_static, peer_payload, sizeof(peer_payload),
             &peer_payload_len, tx, rx, hash);
         memset(ephemeral, 0, sizeof(ephemeral));
+        memset(&responder_state, 0, sizeof(responder_state));
         bool static_match = n >= 48 && noise_bytes_equal(peer_static, p->session.remote_static_public, 32);
         if (!static_match || !noise_trust_check_and_pin(remote_id, peer_static, true)) {
             ESP_LOGW(TAG, "Noise IK responder failed/trust rejected rc=%ld static_match=%u",
                      (long)n, static_match);
-            adaptx_noise_session_clear_handshake_state(&p->session);
             memset(tx, 0, sizeof(tx)); memset(rx, 0, sizeof(rx));
             memset(hash, 0, sizeof(hash));
             return 1;

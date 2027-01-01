@@ -116,7 +116,7 @@ public sealed partial class AdaptXNode
     private void NoiseSessionStageKeysCore(int slot, byte[] tx, byte[] rx) { lock (_coreLock) { if (!_core.NoiseSessionStageKeys(slot, tx, rx)) throw new InvalidOperationException("Unable to stage Noise traffic keys"); } }
     private byte[]? NoiseSessionGetTxKeyCore(int slot) { lock (_coreLock) return _core.NoiseSessionGetTxKey(slot); }
     private byte[]? NoiseSessionGetRxKeyCore(int slot) { lock (_coreLock) return _core.NoiseSessionGetRxKey(slot); }
-    private bool NoiseSessionHasKeysCore(int slot) { var tx = NoiseSessionGetTxKeyCore(slot); var rx = NoiseSessionGetRxKeyCore(slot); bool ok = tx is { Length: 32 } && rx is { Length: 32 }; if (tx != null) CryptographicOperations.ZeroMemory(tx); if (rx != null) CryptographicOperations.ZeroMemory(rx); return ok; }
+    private bool NoiseSessionHasKeysCore(int slot) { lock (_coreLock) return _core.NoiseSessionIsActive(slot); }
     private bool NoiseSessionSetRemoteIdentityCore(int slot, ulong nodeId, byte[] key) { lock (_coreLock) return _core.NoiseSessionSetRemoteIdentity(slot, nodeId, key); }
     private void NoiseSessionClearRemoteIdentityCore(int slot) { lock (_coreLock) _core.NoiseSessionClearRemoteIdentity(slot); }
     private ulong NoiseSessionRemoteNodeIdCore(int slot) { lock (_coreLock) return _core.NoiseSessionRemoteNodeId(slot); }
@@ -423,13 +423,15 @@ public sealed partial class AdaptXNode
         lock (_coreLock)
         {
             int b = NoiseScratch;
-            int state = _core.NoiseSessionHandshakeStatePtr(peer.SessionSlot);
+            // Use scratch memory for responder state so an incoming AXM1 never
+            // wipes or overwrites a live initiator handshake state.
+            int state = b;
             int localPriv = b + 256, localPub = b + 288, ephemeral = b + 320;
             int msg1 = b + 512, emptyPayload = b + 384, msg2 = b + 1024;
             int peerStatic = b + 1536, peerPayload = b + 1568, peerPayloadLen = b + 1824;
             int tx = b + 1832, rx = b + 1864, hash = b + 1896;
             byte[] eph = RandomNumberGenerator.GetBytes(32);
-            _core.NoiseSessionClearHandshakeState(peer.SessionSlot);
+            _core.WriteBytes(state, new byte[256]);
             _core.WriteBytes(localPriv, _noiseStaticPrivate);
             _core.WriteBytes(localPub, _noiseStaticPublic);
             _core.WriteBytes(ephemeral, eph);
@@ -438,18 +440,13 @@ public sealed partial class AdaptXNode
                 msg1, (ushort)message1.Length, emptyPayload, 0, msg2, 512,
                 peerStatic, peerPayload, 256, peerPayloadLen, tx, rx, hash);
             CryptographicOperations.ZeroMemory(eph);
+            _core.WriteBytes(state, new byte[256]);
             if (len < 48 || len > 512)
-            {
-                _core.NoiseSessionClearHandshakeState(peer.SessionSlot);
                 return false;
-            }
             byte[] authenticatedStatic = _core.ReadBytes(peerStatic, 32);
             if (!CryptographicOperations.FixedTimeEquals(authenticatedStatic, (NoiseSessionGetRemoteStaticPublicCore(peer.SessionSlot) ?? Array.Empty<byte>())) ||
                 !TrustNoiseIdentity(NoiseSessionRemoteNodeIdCore(peer.SessionSlot), authenticatedStatic, pin: true))
-            {
-                _core.NoiseSessionClearHandshakeState(peer.SessionSlot);
                 return false;
-            }
             CommitNoiseRekey(peer, _core.ReadBytes(tx, 32), _core.ReadBytes(rx, 32));
             Console.WriteLine($"[NOISE IK] established responder peer={NoiseSessionRemoteNodeIdCore(peer.SessionSlot):X16}");
             byte[] frame = new byte[12 + len];

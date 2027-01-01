@@ -2,7 +2,9 @@
 
 #include <string.h>
 
+#ifndef ADAPTX_PLATFORM_ESP32
 static adaptx_noise_peer_table_t s_default_peer_table;
+#endif
 
 void adaptx_noise_peer_table_init(adaptx_noise_peer_table_t *table) {
     if (table) memset(table, 0, sizeof(*table));
@@ -55,6 +57,7 @@ int adaptx_noise_peer_table_release(adaptx_noise_peer_table_t *table,
     return 1;
 }
 
+#ifndef ADAPTX_PLATFORM_ESP32
 void adaptx_noise_peer_table_default_init(void) {
     adaptx_noise_peer_table_init(&s_default_peer_table);
 }
@@ -70,3 +73,4 @@ int adaptx_noise_peer_table_default_touch(uint32_t slot, uint64_t now_ms) {
 int adaptx_noise_peer_table_default_release(uint32_t slot) {
     return adaptx_noise_peer_table_release(&s_default_peer_table, slot);
 }
+#endif /* !ADAPTX_PLATFORM_ESP32 */
