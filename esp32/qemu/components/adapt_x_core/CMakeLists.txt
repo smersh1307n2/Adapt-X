@@ -19,6 +19,7 @@ idf_component_register(
         "${ADAPT_X_CORE_DIR}/adapt_x_discovery.c"
         "${ADAPT_X_CORE_DIR}/adapt_x_nat.c"
     INCLUDE_DIRS "${ADAPT_X_CORE_DIR}"
+    PRIV_REQUIRES mbedtls
 )
 target_compile_definitions(${COMPONENT_LIB} PUBLIC
     ADAPTX_NATIVE=1 ADAPTX_PLATFORM_ESP32=1 ADAPTX_PROFILE_ESP32=1

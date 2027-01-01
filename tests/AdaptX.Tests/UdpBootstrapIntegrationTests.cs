@@ -202,10 +202,13 @@ public sealed class UdpBootstrapIntegrationTests
                 Assert.True(receiver.AddSeed(sender.LocalEndpoint!));
 
                 for (int i = 0; i < 100 &&
-                     (sender.NoiseSessionCount == 0 || receiver.NoiseSessionCount == 0); i++)
+                     (sender.NoiseSessionCount == 0 || receiver.NoiseSessionCount == 0 ||
+                      sender.GetStats().NeighborCount == 0 || receiver.GetStats().NeighborCount == 0); i++)
                     await Task.Delay(50);
                 Assert.True(sender.NoiseSessionCount > 0, "Initial Noise IK session was not established.");
                 Assert.True(receiver.NoiseSessionCount > 0, "Initial responder Noise IK session was not established.");
+                Assert.True(sender.GetStats().NeighborCount > 0, "Sender has no direct neighbor route after Noise IK.");
+                Assert.True(receiver.GetStats().NeighborCount > 0, "Responder has no direct neighbor route after Noise IK.");
 
                 byte[] firstPayload = System.Text.Encoding.UTF8.GetBytes("before-peer-restart");
                 Assert.True(await sender.SendToNodeAsync(receiverId, firstPayload));
