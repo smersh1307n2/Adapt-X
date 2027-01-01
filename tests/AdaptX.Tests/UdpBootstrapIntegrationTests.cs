@@ -335,20 +335,25 @@ public sealed class UdpBootstrapIntegrationTests
             byte[] activeTx = Enumerable.Repeat((byte)0x51, 32).ToArray();
             byte[] activeRx = Enumerable.Repeat((byte)0x62, 32).ToArray();
             byte[] pendingM1 = Enumerable.Range(0, 96).Select(i => (byte)i).ToArray();
+            int sessionSlot = (int)Field("SessionSlot").GetValue(peer)!;
             lock (sync)
             {
-                Field("RemoteNodeId").SetValue(peer, nodeId ^ 0xA5A5A5A5A5A5A5A5UL);
-                Field("RemoteBootNonce").SetValue(peer, 100UL);
-                Field("PendingRemoteBootNonce").SetValue(peer, 200UL);
-                Field("RemoteStaticPublic").SetValue(peer, Enumerable.Repeat((byte)0x33, 32).ToArray());
-                Field("TxKey").SetValue(peer, activeTx);
-                Field("RxKey").SetValue(peer, activeRx);
-                Field("InitiatorPending").SetValue(peer, true);
-                Field("PendingMessage1").SetValue(peer, pendingM1);
-                Field("HandshakeRetries").SetValue(peer, 5);
-                Field("LastMessage1SentUtc").SetValue(peer, DateTime.UtcNow.AddSeconds(-2));
-                Field("HelloSent").SetValue(peer, true);
-                Field("LastHelloSentUtc").SetValue(peer, DateTime.UtcNow.AddSeconds(-2));
+                Assert.True((bool)InvokePrivate(node, "NoiseSessionSetRemoteIdentityCore",
+                    sessionSlot, nodeId ^ 0xA5A5A5A5A5A5A5A5UL,
+                    Enumerable.Repeat((byte)0x33, 32).ToArray())!);
+                InvokePrivate(node, "NoiseSessionStageKeysCore", sessionSlot, activeTx, activeRx);
+                InvokePrivate(node, "NoiseSessionCommitCore", sessionSlot);
+                ulong nowMs = (ulong)Environment.TickCount64;
+                InvokePrivate(node, "NoiseSessionSetRemoteBootNonceCore", sessionSlot, 100UL);
+                InvokePrivate(node, "NoiseSessionSetPendingRemoteBootNonceCore", sessionSlot, 200UL);
+                InvokePrivate(node, "NoiseSessionSetPendingMessage1Core", sessionSlot, pendingM1);
+                Assert.True((bool)InvokePrivate(node, "NoiseSessionNoteRemoteRestartCore",
+                    sessionSlot, nowMs - 2000UL, 2000UL)!);
+                InvokePrivate(node, "NoiseSessionBeginInitiatorCore", sessionSlot);
+                InvokePrivate(node, "NoiseSessionMarkMessage1SentCore",
+                    sessionSlot, nowMs - 2000UL);
+                InvokePrivate(node, "NoiseSessionMarkHelloSentCore",
+                    sessionSlot, nowMs - 2000UL);
                 typeof(AdaptXNode).GetMethod(
                     "MaintainNoiseHandshakes", BindingFlags.Instance | BindingFlags.NonPublic)!
                     .Invoke(node, null);
@@ -370,9 +375,10 @@ public sealed class UdpBootstrapIntegrationTests
 
             Assert.True(gotHello, "Active rekey maintenance did not retransmit HELLO.");
             Assert.Equal(pendingM1, sentM1);
-            Assert.Same(pendingM1, Field("PendingMessage1").GetValue(peer));
-            Assert.Same(activeTx, Field("TxKey").GetValue(peer));
-            Assert.Same(activeRx, Field("RxKey").GetValue(peer));
+            Assert.Equal(pendingM1, (byte[])InvokePrivate(node,
+                "NoiseSessionGetPendingMessage1Core", (int)Field("SessionSlot").GetValue(peer)!)!);
+            Assert.Equal(activeTx, (byte[])InvokePrivate(node, "NoiseSessionGetTxKeyCore", sessionSlot)!);
+            Assert.Equal(activeRx, (byte[])InvokePrivate(node, "NoiseSessionGetRxKeyCore", sessionSlot)!);
         }
         finally
         {
@@ -382,89 +388,114 @@ public sealed class UdpBootstrapIntegrationTests
     }
 
     [Fact]
-    public void NoiseIkRekey_ResetsReplayWindowOnlyWhenNewKeysAreCommitted()
+    public async Task NoiseIkRekey_ResetsReplayWindowOnlyWhenNewKeysAreCommitted()
     {
+        await using var node = new AdaptXNode(CreateOptions(0x1020304050607080));
         Type peerType = typeof(AdaptXNode).GetNestedType(
             "NoisePeerSession", BindingFlags.NonPublic)!;
         object peer = Activator.CreateInstance(peerType, nonPublic: true)!;
         FieldInfo Field(string name) => peerType.GetField(
             name, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)!;
+
+        const int sessionSlot = 0;
+        Field("SessionSlot").SetValue(peer, sessionSlot);
+        InvokePrivate(node, "NoiseSessionInitCore", sessionSlot);
+        InvokePrivate(node, "NoiseSessionCommitCore", sessionSlot);
+        for (int i = 0; i < 77; i++)
+            _ = InvokePrivate(node, "NoiseSessionNextTxCore", sessionSlot);
+        Assert.True((bool)InvokePrivate(node, "NoiseSessionReplayCommitCore",
+            sessionSlot, 123UL)!);
 
         byte[] oldTx = Enumerable.Repeat((byte)0x11, 32).ToArray();
         byte[] oldRx = Enumerable.Repeat((byte)0x22, 32).ToArray();
         byte[] newTx = Enumerable.Repeat((byte)0x33, 32).ToArray();
         byte[] newRx = Enumerable.Repeat((byte)0x44, 32).ToArray();
-        Field("TxKey").SetValue(peer, oldTx);
-        Field("RxKey").SetValue(peer, oldRx);
-        Field("TxSequence").SetValue(peer, 77UL);
-        Field("RxHighest").SetValue(peer, 123UL);
-        Field("RxBitmap").SetValue(peer, 0xA5UL);
-        Field("RxInitialized").SetValue(peer, true);
-        Field("RemoteBootNonce").SetValue(peer, 100UL);
-        Field("PendingRemoteBootNonce").SetValue(peer, 200UL);
-        Field("LastResponderMessage1").SetValue(peer, new byte[] { 1, 2, 3 });
-        Field("LastResponderMessage2").SetValue(peer, new byte[] { 4, 5, 6 });
-        Field("PendingMessage1").SetValue(peer, new byte[] { 7, 8, 9 });
-        Field("InitiatorPending").SetValue(peer, true);
+        byte[] responderM1 = [1, 2, 3];
+        byte[] responderM2 = [4, 5, 6];
+        byte[] pendingM1 = [7, 8, 9];
+        InvokePrivate(node, "NoiseSessionStageKeysCore", sessionSlot, oldTx, oldRx);
+        InvokePrivate(node, "NoiseSessionCommitCore", sessionSlot);
+        InvokePrivate(node, "NoiseSessionSetRemoteBootNonceCore", sessionSlot, 100UL);
+        InvokePrivate(node, "NoiseSessionSetPendingRemoteBootNonceCore", sessionSlot, 200UL);
+        InvokePrivate(node, "NoiseSessionCacheResponderMessagesCore",
+            sessionSlot, responderM1, responderM2);
+        Assert.Equal(responderM2, (byte[])InvokePrivate(node,
+            "NoiseSessionGetCachedResponderMessage2Core", sessionSlot, responderM1)!);
+        InvokePrivate(node, "NoiseSessionSetPendingMessage1Core", sessionSlot, pendingM1);
+        InvokePrivate(node, "NoiseSessionBeginInitiatorCore", sessionSlot);
 
         MethodInfo commit = typeof(AdaptXNode).GetMethod(
-            "CommitNoiseRekey", BindingFlags.Static | BindingFlags.NonPublic)!;
-        commit.Invoke(null, [peer, newTx, newRx]);
+            "CommitNoiseRekey", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        commit.Invoke(node, [peer, newTx, newRx]);
 
-        Assert.All(oldTx, value => Assert.Equal(0, value));
-        Assert.All(oldRx, value => Assert.Equal(0, value));
-        Assert.Equal(newTx, (byte[])Field("TxKey").GetValue(peer)!);
-        Assert.Equal(newRx, (byte[])Field("RxKey").GetValue(peer)!);
-        Assert.Equal(1UL, (ulong)Field("TxSequence").GetValue(peer)!);
-        Assert.Equal(0UL, (ulong)Field("RxHighest").GetValue(peer)!);
-        Assert.Equal(0UL, (ulong)Field("RxBitmap").GetValue(peer)!);
-        Assert.False((bool)Field("RxInitialized").GetValue(peer)!);
-        Assert.Equal(200UL, (ulong)Field("RemoteBootNonce").GetValue(peer)!);
-        Assert.Equal(0UL, (ulong)Field("PendingRemoteBootNonce").GetValue(peer)!);
-        Assert.Null(Field("PendingMessage1").GetValue(peer));
-        Assert.Null(Field("LastResponderMessage1").GetValue(peer));
-        Assert.Null(Field("LastResponderMessage2").GetValue(peer));
-        Assert.False((bool)Field("InitiatorPending").GetValue(peer)!);
+        Assert.All(newTx, value => Assert.Equal(0, value));
+        Assert.All(newRx, value => Assert.Equal(0, value));
+        Assert.Equal(Enumerable.Repeat((byte)0x33, 32),
+            (byte[])InvokePrivate(node, "NoiseSessionGetTxKeyCore", sessionSlot)!);
+        Assert.Equal(Enumerable.Repeat((byte)0x44, 32),
+            (byte[])InvokePrivate(node, "NoiseSessionGetRxKeyCore", sessionSlot)!);
+        Assert.Equal(1UL, (ulong)InvokePrivate(node, "NoiseSessionNextTxCore", sessionSlot)!);
+        Assert.True((bool)InvokePrivate(node, "NoiseSessionReplayAllowedCore",
+            sessionSlot, 123UL)!);
+        Assert.Equal(200UL, (ulong)InvokePrivate(node, "NoiseSessionRemoteBootNonceCore", sessionSlot)!);
+        Assert.Equal(0UL, (ulong)InvokePrivate(node, "NoiseSessionPendingRemoteBootNonceCore", sessionSlot)!);
+        Assert.Null(InvokePrivate(node, "NoiseSessionGetPendingMessage1Core", sessionSlot));
+        Assert.Null(InvokePrivate(node, "NoiseSessionGetCachedResponderMessage2Core",
+            sessionSlot, responderM1));
+        Assert.False((bool)InvokePrivate(node, "NoiseSessionIsInitiatorPendingCore",
+            sessionSlot)!);
     }
 
     [Fact]
-    public void NoiseIkCancelPendingRekey_PreservesCurrentSessionAndReplayWindow()
+    public async Task NoiseIkCancelPendingRekey_PreservesCurrentSessionAndReplayWindow()
     {
+        await using var node = new AdaptXNode(CreateOptions(0x1020304050607081));
         Type peerType = typeof(AdaptXNode).GetNestedType(
             "NoisePeerSession", BindingFlags.NonPublic)!;
         object peer = Activator.CreateInstance(peerType, nonPublic: true)!;
         FieldInfo Field(string name) => peerType.GetField(
             name, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)!;
 
+        const int sessionSlot = 0;
+        Field("SessionSlot").SetValue(peer, sessionSlot);
+        InvokePrivate(node, "NoiseSessionInitCore", sessionSlot);
         byte[] activeTx = Enumerable.Repeat((byte)0x51, 32).ToArray();
         byte[] activeRx = Enumerable.Repeat((byte)0x62, 32).ToArray();
+        InvokePrivate(node, "NoiseSessionStageKeysCore", sessionSlot, activeTx, activeRx);
+        InvokePrivate(node, "NoiseSessionCommitCore", sessionSlot);
+        for (int i = 0; i < 42; i++)
+            _ = InvokePrivate(node, "NoiseSessionNextTxCore", sessionSlot);
+        Assert.True((bool)InvokePrivate(node, "NoiseSessionReplayCommitCore",
+            sessionSlot, 88UL)!);
+
         byte[] handshake = Enumerable.Repeat((byte)0x73, 256).ToArray();
         byte[] message1 = [9, 8, 7, 6];
-        Field("TxKey").SetValue(peer, activeTx);
-        Field("RxKey").SetValue(peer, activeRx);
-        Field("HandshakeState").SetValue(peer, handshake);
-        Field("PendingMessage1").SetValue(peer, message1);
-        Field("InitiatorPending").SetValue(peer, true);
-        Field("HandshakeRetries").SetValue(peer, 4);
-        Field("TxSequence").SetValue(peer, 42UL);
-        Field("RxHighest").SetValue(peer, 88UL);
-        Field("RxBitmap").SetValue(peer, 0x55UL);
-        Field("RxInitialized").SetValue(peer, true);
+        int handshakePtr = (int)InvokePrivate(node,
+            "NoiseSessionHandshakeStatePtrCore", sessionSlot)!;
+        var core = (AdaptX.Core.WasmCore)typeof(AdaptXNode).GetField(
+            "_core", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(node)!;
+        core.WriteBytes(handshakePtr, handshake);
+        InvokePrivate(node, "NoiseSessionSetPendingMessage1Core", sessionSlot, message1);
+        InvokePrivate(node, "NoiseSessionBeginInitiatorCore", sessionSlot);
+        InvokePrivate(node, "NoiseSessionMarkMessage1SentCore",
+            sessionSlot, (ulong)Environment.TickCount64);
 
         MethodInfo cancel = typeof(AdaptXNode).GetMethod(
-            "CancelNoiseInitiator", BindingFlags.Static | BindingFlags.NonPublic)!;
-        cancel.Invoke(null, [peer]);
+            "CancelNoiseInitiator", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        cancel.Invoke(node, [peer]);
 
-        Assert.Same(activeTx, Field("TxKey").GetValue(peer));
-        Assert.Same(activeRx, Field("RxKey").GetValue(peer));
-        Assert.All(handshake, value => Assert.Equal(0, value));
-        Assert.All(message1, value => Assert.Equal(0, value));
-        Assert.Null(Field("PendingMessage1").GetValue(peer));
-        Assert.False((bool)Field("InitiatorPending").GetValue(peer)!);
-        Assert.Equal(42UL, (ulong)Field("TxSequence").GetValue(peer)!);
-        Assert.Equal(88UL, (ulong)Field("RxHighest").GetValue(peer)!);
-        Assert.Equal(0x55UL, (ulong)Field("RxBitmap").GetValue(peer)!);
-        Assert.True((bool)Field("RxInitialized").GetValue(peer)!);
+        Assert.Equal(activeTx, (byte[])InvokePrivate(node, "NoiseSessionGetTxKeyCore", sessionSlot)!);
+        Assert.Equal(activeRx, (byte[])InvokePrivate(node, "NoiseSessionGetRxKeyCore", sessionSlot)!);
+        Assert.All(core.ReadBytes(handshakePtr, 256), value => Assert.Equal(0, value));
+        Assert.Null(InvokePrivate(node, "NoiseSessionGetPendingMessage1Core", sessionSlot));
+        Assert.False((bool)InvokePrivate(node, "NoiseSessionIsInitiatorPendingCore",
+            sessionSlot)!);
+        Assert.Equal(43UL, (ulong)InvokePrivate(node, "NoiseSessionNextTxCore",
+            sessionSlot)!);
+        Assert.False((bool)InvokePrivate(node, "NoiseSessionReplayAllowedCore",
+            sessionSlot, 88UL)!);
+        Assert.True((bool)InvokePrivate(node, "NoiseSessionReplayAllowedCore",
+            sessionSlot, 87UL)!);
     }
 
     [Fact]
@@ -508,14 +539,19 @@ public sealed class UdpBootstrapIntegrationTests
             {
                 object session = entry.Value!;
                 Type sessionType = session.GetType();
-                ulong peerNodeId = (ulong)sessionType.GetField("RemoteNodeId")!.GetValue(session)!;
+                int sessionSlot = (int)sessionType.GetField("SessionSlot")!.GetValue(session)!;
+                ulong peerNodeId = (ulong)InvokePrivate(node, "NoiseSessionRemoteNodeIdCore", sessionSlot)!;
                 if (peerNodeId != remoteNodeId) continue;
-                if (sessionType.GetField("TxKey")!.GetValue(session) is byte[] key)
-                    return key.ToArray();
+                if (InvokePrivate(node, "NoiseSessionGetTxKeyCore", sessionSlot) is byte[] key)
+                    return key;
             }
         }
         return null;
     }
+
+    private static object? InvokePrivate(AdaptXNode node, string methodName, params object?[] args)
+        => typeof(AdaptXNode).GetMethod(
+            methodName, BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(node, args);
 
     private static AdaptXNodeOptions CreateOptions(ulong nodeId, int bindPort = 0) => new()
     {

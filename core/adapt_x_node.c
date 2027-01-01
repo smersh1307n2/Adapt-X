@@ -4823,6 +4823,8 @@ int32_t adaptx_node_restore_rejoin(adaptx_node_t* node,
 #include "adapt_x_x25519.c"
 #include "adapt_x_aead.c"
 #include "adapt_x_noise.c"
+#include "adapt_x_noise_session.c"
+#include "adapt_x_noise_peer_table.c"
 #include "adapt_x_node_bootstrap.c"
 #include "adapt_x_socket.c"
 

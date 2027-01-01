@@ -93,10 +93,12 @@ static const char *TAG = "ADAPTX";
 /* Optional local-only Wi-Fi profile. Copy wifi_credentials.example.h to
  * wifi_credentials.h and fill in the credentials; the latter is git-ignored.
  * Kconfig remains the fallback for builds without a local credentials file. */
-#if defined(__has_include)
-#  if __has_include("wifi_credentials.h")
-#    include "wifi_credentials.h"
-#  endif
+/* GCC exposes __has_include as a preprocessor operator, not necessarily
+ * as a macro detectable with defined(__has_include). ESP-IDF's GCC 14
+ * supports the operator directly; use it so local Wi-Fi profiles are
+ * actually picked up by the firmware build. */
+#if __has_include("wifi_credentials.h")
+#  include "wifi_credentials.h"
 #endif
 
 #ifndef CONFIG_ADAPTX_WIFI_SSID
@@ -437,41 +439,24 @@ static socklen_t packed_to_sockaddr(const uint8_t* packed, uint8_t packed_len,
 /* Noise IK direct-neighbor transport. Bootstrap only discovers endpoints; it
  * never carries or derives Noise keys. Packets are encrypted hop-by-hop so
  * intermediate AdaptX routers can forward ROUTE packets normally. */
-#define ADAPTX_NOISE_PEER_SLOTS 8u
+#define ADAPTX_NOISE_PEER_SLOTS ADAPTX_NOISE_PEER_TABLE_CAPACITY
 #define ADAPTX_NOISE_HELLO_SIZE 52u
 #define ADAPTX_NOISE_FRAME_HEADER 20u
 #define ADAPTX_NOISE_FRAME_OVERHEAD 36u
 #define ADAPTX_NOISE_M1_MAX 128u
-#define ADAPTX_NOISE_ACTIVE_REKEY_MAX_RETRIES 10u
-#define ADAPTX_NOISE_ACTIVE_REKEY_COOLDOWN_MS 2000u
-#define ADAPTX_NOISE_ACTIVE_REKEY_TTL_MS 10000u
-#define ADAPTX_NOISE_ACTIVE_RESPONDER_COOLDOWN_MS 1000u
 
 typedef struct {
-    uint8_t used, hello_sent, initiator_pending, active;
+    uint8_t used;
     uint8_t addr[ADAPTX_ADDR_SIZE], addr_len;
-    uint64_t node_id, remote_boot_nonce, pending_remote_boot_nonce;
-    uint32_t hello_last_ms, last_seen_ms, last_m1_ms;
-    uint32_t last_rekey_ms, last_responder_ms;
-    uint8_t rekey_started, responder_attempt_started;
-    uint8_t handshake_retries, pending_m1_len;
-    uint8_t pending_m1[ADAPTX_NOISE_M1_MAX];
     uint8_t pending_data_count;
     uint16_t pending_data_len[2];
     uint32_t pending_data_ms[2];
     uint8_t pending_data[2][ADAPTX_MAX_PACKET];
-    uint8_t last_m1[ADAPTX_NOISE_M1_MAX];
-    uint8_t last_m1_len;
-    uint16_t last_m2_len;
-    uint8_t last_m2[12 + ADAPTX_MAX_PACKET];
-    uint8_t remote_static[32];
-    adaptx_noise_ik_state_t handshake;
-    uint8_t tx_key[32], rx_key[32];
-    uint64_t tx_sequence, rx_highest, rx_bitmap;
-    uint8_t rx_initialized;
+    adaptx_noise_session_t session;
 } adaptx_noise_peer_t;
 
 static adaptx_noise_peer_t s_noise_peers[ADAPTX_NOISE_PEER_SLOTS];
+static adaptx_noise_peer_table_t s_noise_peer_table;
 static uint8_t s_noise_static_private[32];
 static uint8_t s_noise_static_public[32];
 static uint64_t s_noise_boot_nonce;
@@ -571,77 +556,49 @@ static bool noise_magic(const uint8_t *p, int n, const char *m) {
 }
 static adaptx_noise_peer_t *noise_peer_get(const uint8_t *addr, uint8_t addr_len) {
     if (!addr || (addr_len != 6 && addr_len != 18)) return NULL;
-    uint32_t now_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
-    adaptx_noise_peer_t *free_slot = NULL;
-    adaptx_noise_peer_t *oldest_idle = NULL;
-    uint32_t oldest_age = 0;
+    uint64_t now_ms = (uint64_t)(esp_timer_get_time() / 1000LL);
+    uint32_t protected_mask = 0;
     for (unsigned i = 0; i < ADAPTX_NOISE_PEER_SLOTS; ++i) {
         adaptx_noise_peer_t *p = &s_noise_peers[i];
-        if (!p->used) { if (!free_slot) free_slot = p; continue; }
+        if (!p->used) continue;
         if (p->addr_len == addr_len && memcmp(p->addr, addr, addr_len) == 0) {
-            p->last_seen_ms = now_ms;
+            (void)adaptx_noise_peer_table_touch(&s_noise_peer_table, i, now_ms);
             return p;
         }
-        /* Never evict an established session or an in-flight handshake. */
-        if (!p->active && !p->initiator_pending && p->pending_data_count == 0) {
-            uint32_t age = now_ms - p->last_seen_ms;
-            if (!oldest_idle || age > oldest_age) { oldest_idle = p; oldest_age = age; }
-        }
+        if (p->session.active || p->session.initiator_pending || p->pending_data_count != 0)
+            protected_mask |= (UINT32_C(1) << i);
     }
-    if (!free_slot) free_slot = oldest_idle;
-    if (!free_slot) return NULL; /* all slots are active or handshaking */
-    memset(free_slot, 0, sizeof(*free_slot));
-    free_slot->used = 1;
-    free_slot->addr_len = addr_len;
-    free_slot->last_seen_ms = now_ms;
-    memcpy(free_slot->addr, addr, addr_len);
-    free_slot->tx_sequence = 1;
-    return free_slot;
+
+    int slot = adaptx_noise_peer_table_acquire(&s_noise_peer_table, now_ms, protected_mask);
+    if (slot < 0) return NULL; /* Never evict active, handshaking, or queued peers. */
+    adaptx_noise_peer_t *peer = &s_noise_peers[(unsigned)slot];
+    if (peer->used) {
+        adaptx_noise_session_deactivate(&peer->session);
+        adaptx_noise_session_clear_remote_identity(&peer->session);
+    }
+    memset(peer, 0, sizeof(*peer));
+    peer->used = 1;
+    peer->addr_len = addr_len;
+    memcpy(peer->addr, addr, addr_len);
+    adaptx_noise_session_init(&peer->session);
+    return peer;
 }
 static void noise_peer_reset_session(adaptx_noise_peer_t *p) {
     if (!p) return;
-    memset(&p->handshake, 0, sizeof(p->handshake));
-    memset(p->tx_key, 0, sizeof(p->tx_key));
-    memset(p->rx_key, 0, sizeof(p->rx_key));
-    p->active = 0;
-    p->initiator_pending = 0;
-    p->hello_sent = 0;
-    p->hello_last_ms = 0;
-    p->tx_sequence = 1;
-    p->rx_highest = 0;
-    p->rx_bitmap = 0;
-    p->rx_initialized = 0;
-    memset(p->pending_m1, 0, sizeof(p->pending_m1));
-    p->pending_m1_len = 0;
-    memset(p->last_m1, 0, sizeof(p->last_m1));
-    p->last_m1_len = 0;
-    memset(p->last_m2, 0, sizeof(p->last_m2));
-    p->last_m2_len = 0;
-    p->handshake_retries = 0;
-    p->last_m1_ms = 0;
-    p->pending_remote_boot_nonce = 0;
-    p->last_rekey_ms = 0;
-    p->last_responder_ms = 0;
-    p->rekey_started = 0;
-    p->responder_attempt_started = 0;
+    adaptx_noise_session_deactivate(&p->session);
 }
 static void noise_cancel_initiator(adaptx_noise_peer_t *p) {
     if (!p) return;
-    memset(&p->handshake, 0, sizeof(p->handshake));
-    memset(p->pending_m1, 0, sizeof(p->pending_m1));
-    p->pending_m1_len = 0;
-    p->initiator_pending = 0;
-    p->handshake_retries = 0;
-    p->last_m1_ms = 0;
+    adaptx_noise_session_cancel_initiator(&p->session);
 }
 
 static adaptx_noise_peer_t *noise_peer_find(const uint8_t *addr, uint8_t addr_len) {
     if (!addr) return NULL;
-    uint32_t now_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+    uint64_t now_ms = (uint64_t)(esp_timer_get_time() / 1000LL);
     for (unsigned i = 0; i < ADAPTX_NOISE_PEER_SLOTS; ++i) {
         adaptx_noise_peer_t *p = &s_noise_peers[i];
         if (p->used && p->addr_len == addr_len && memcmp(p->addr, addr, addr_len) == 0) {
-            p->last_seen_ms = now_ms;
+            (void)adaptx_noise_peer_table_touch(&s_noise_peer_table, i, now_ms);
             return p;
         }
     }
@@ -651,9 +608,9 @@ static void noise_send_hello(int sock, bool sock_is_v6, uint64_t node_id,
                              const uint8_t *addr, uint8_t addr_len) {
     adaptx_noise_peer_t *p = noise_peer_get(addr, addr_len);
     if (!p || !s_noise_boot_nonce ||
-        (p->active && p->pending_remote_boot_nonce == 0)) return;
-    uint32_t now_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
-    if (p->hello_sent && (uint32_t)(now_ms - p->hello_last_ms) < 1000u) return;
+        (p->session.active && p->session.pending_remote_boot_nonce == 0)) return;
+    uint64_t now_ms = (uint64_t)(esp_timer_get_time() / 1000LL);
+    if (!adaptx_noise_session_hello_due(&p->session, now_ms, 1000u)) return;
     struct sockaddr_storage dst;
     socklen_t dst_len = packed_to_sockaddr(addr, addr_len, sock_is_v6, &dst);
     if (!dst_len) return;
@@ -662,29 +619,31 @@ static void noise_send_hello(int sock, bool sock_is_v6, uint64_t node_id,
     noise_write_u64le(frame + 12, s_noise_boot_nonce);
     memcpy(frame + 20, s_noise_static_public, 32);
     if (sendto(sock, frame, sizeof(frame), 0, (struct sockaddr *)&dst, dst_len) == (int)sizeof(frame)) {
-        p->hello_sent = 1;
-        p->hello_last_ms = now_ms;
+        adaptx_noise_session_mark_hello_sent(&p->session, now_ms);
     }
 }
 static void noise_start_initiator(int sock, const struct sockaddr_storage *from,
                                   socklen_t from_len, uint64_t node_id,
                                   const adaptx_platform_t *platform,
                                   adaptx_noise_peer_t *peer) {
-    if (!peer || !peer->node_id ||
-        (peer->active && peer->pending_remote_boot_nonce == 0) ||
-        peer->initiator_pending || node_id > peer->node_id ||
+    if (!peer || !peer->session.remote_node_id ||
+        (peer->session.active && peer->session.pending_remote_boot_nonce == 0) ||
+        peer->session.initiator_pending || node_id > peer->session.remote_node_id ||
         !platform || !platform->random_bytes) {
         return;
     }
     uint8_t ephemeral[32], m1[ADAPTX_MAX_PACKET];
     int32_t rng_rc = platform->random_bytes(ephemeral, sizeof(ephemeral), platform->ctx);
     if (rng_rc != 32) { ESP_LOGW(TAG, "Noise IK RNG failed rc=%ld", (long)rng_rc); return; }
-    memset(&peer->handshake, 0, sizeof(peer->handshake));
-    int32_t n = adaptx_noise_ik_initiator_start(&peer->handshake,
-        s_noise_static_private, s_noise_static_public, peer->remote_static,
+    adaptx_noise_ik_state_t *handshake = (adaptx_noise_ik_state_t *)(void *)
+        adaptx_noise_session_handshake_state_ptr(&peer->session);
+    adaptx_noise_session_clear_handshake_state(&peer->session);
+    int32_t n = adaptx_noise_ik_initiator_start(handshake,
+        s_noise_static_private, s_noise_static_public, peer->session.remote_static_public,
         ephemeral, NULL, 0, m1, sizeof(m1));
     memset(ephemeral, 0, sizeof(ephemeral));
     if (n < 96 || n > (int32_t)sizeof(m1)) {
+        adaptx_noise_session_clear_handshake_state(&peer->session);
         ESP_LOGW(TAG, "Noise IK M1 build failed rc=%ld", (long)n);
         return;
     }
@@ -693,13 +652,13 @@ static void noise_start_initiator(int sock, const struct sockaddr_storage *from,
     memcpy(frame + 12, m1, (size_t)n);
     int sent = sendto(sock, frame, (size_t)(12 + n), 0,
                       (const struct sockaddr *)from, from_len);
-    if (sent == (int)(12 + n) && n <= (int32_t)sizeof(peer->pending_m1)) {
-        memcpy(peer->pending_m1, m1, (size_t)n);
-        peer->pending_m1_len = (uint8_t)n;
-        peer->initiator_pending = 1;
-        peer->handshake_retries = 1;
-        peer->last_m1_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+    if (sent == (int)(12 + n) && n <= ADAPTX_NOISE_M1_MAX &&
+        adaptx_noise_session_set_pending_message1(&peer->session, m1, (uint16_t)n)) {
+        adaptx_noise_session_begin_initiator(&peer->session);
+        adaptx_noise_session_mark_message1_sent(
+            &peer->session, (uint64_t)(esp_timer_get_time() / 1000LL));
     } else ESP_LOGW(TAG, "Noise IK M1 send failed/short errno=%d sent=%d", errno, sent);
+    memset(m1, 0, sizeof(m1));
 }
 static int noise_handle_control(int sock, bool sock_is_v6, uint64_t node_id,
                                 const adaptx_platform_t *platform,
@@ -719,42 +678,35 @@ static int noise_handle_control(int sock, bool sock_is_v6, uint64_t node_id,
         }
         adaptx_noise_peer_t *p = noise_peer_get(packed_from, packed_len);
         if (!p) return 1;
-        if (p->node_id && (p->node_id != remote_id ||
-            !noise_bytes_equal(p->remote_static, packet + 20, 32))) {
-            /* HELLO is unauthenticated and cannot replace/reset an established identity. */
+        if (!adaptx_noise_session_set_remote_identity(&p->session, remote_id, packet + 20)) {
+            /* HELLO is unauthenticated and cannot replace/reset a known identity. */
             ESP_LOGW(TAG, "Noise HELLO identity changed for existing endpoint; ignored");
             return 1;
         }
-        bool remote_restarted = p->remote_boot_nonce != 0 &&
-            remote_boot_nonce != p->remote_boot_nonce &&
-            remote_boot_nonce != p->pending_remote_boot_nonce;
+        bool remote_restarted = p->session.remote_boot_nonce != 0 &&
+            remote_boot_nonce != p->session.remote_boot_nonce &&
+            remote_boot_nonce != p->session.pending_remote_boot_nonce;
         if (remote_restarted) {
-            if (p->active) {
-                uint32_t now_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+            if (p->session.active) {
+                uint64_t now_ms = (uint64_t)(esp_timer_get_time() / 1000LL);
                 /* Unauthenticated HELLO must not abort an in-flight rekey or
                  * trigger unbounded X25519 work on rotating boot nonces. */
-                if (p->initiator_pending) return 1;
-                if (p->rekey_started &&
-                    (uint32_t)(now_ms - p->last_rekey_ms) < ADAPTX_NOISE_ACTIVE_REKEY_COOLDOWN_MS)
+                if (!adaptx_noise_session_note_remote_restart(
+                        &p->session, now_ms, ADAPTX_NOISE_ACTIVE_REKEY_COOLDOWN_MS))
                     return 1;
-                p->pending_remote_boot_nonce = remote_boot_nonce;
-                p->last_rekey_ms = now_ms;
-                p->rekey_started = 1;
+                adaptx_noise_session_set_pending_remote_boot_nonce(&p->session, remote_boot_nonce);
                 noise_cancel_initiator(p);
             } else {
                 noise_peer_reset_session(p);
-                p->remote_boot_nonce = remote_boot_nonce;
-                memcpy(p->remote_static, packet + 20, 32);
+                adaptx_noise_session_set_remote_boot_nonce(&p->session, remote_boot_nonce);
             }
         }
-        p->node_id = remote_id;
-        if (!p->active) {
-            p->remote_boot_nonce = remote_boot_nonce;
-            memcpy(p->remote_static, packet + 20, 32);
-        }
+        if (!p->session.active)
+            adaptx_noise_session_set_remote_boot_nonce(&p->session, remote_boot_nonce);
         /* Always answer a peer HELLO. Our first HELLO may have been lost or
          * may have gone through a different NAT-mapped endpoint. */
-        if (!p->hello_sent || (uint32_t)((uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS) - p->hello_last_ms) >= 1000u) {
+        uint64_t hello_now_ms = (uint64_t)(esp_timer_get_time() / 1000LL);
+        if (adaptx_noise_session_hello_due(&p->session, hello_now_ms, 1000u)) {
             uint8_t hello[ADAPTX_NOISE_HELLO_SIZE] = {'A','X','H','1'};
             noise_write_u64le(hello + 4, node_id);
             noise_write_u64le(hello + 12, s_noise_boot_nonce);
@@ -762,8 +714,7 @@ static int noise_handle_control(int sock, bool sock_is_v6, uint64_t node_id,
             int hello_sent = sendto(sock, hello, sizeof(hello), 0,
                                     (const struct sockaddr *)from, from_len);
             if (hello_sent == (int)sizeof(hello)) {
-                p->hello_sent = 1;
-                p->hello_last_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+                adaptx_noise_session_mark_hello_sent(&p->session, hello_now_ms);
             }
         }
         noise_start_initiator(sock, from, from_len, node_id, platform, p);
@@ -773,121 +724,88 @@ static int noise_handle_control(int sock, bool sock_is_v6, uint64_t node_id,
         if (packet_len < 12 + 96 || packet_len > 12 + ADAPTX_MAX_PACKET) return 1;
         uint64_t remote_id = noise_read_u64le(packet + 4);
         adaptx_noise_peer_t *p = noise_peer_find(packed_from, packed_len);
-        if (!p || p->node_id != remote_id) return 1;
-        if (p->active) {
+        if (!p || p->session.remote_node_id != remote_id) return 1;
+        if (p->session.active) {
             uint16_t received_m1_len = (uint16_t)(packet_len - 12);
-            if (p->last_m1_len == received_m1_len &&
-                received_m1_len > 0 &&
-                memcmp(p->last_m1, packet + 12, received_m1_len) == 0 &&
-                p->last_m2_len > 0) {
-                (void)sendto(sock, p->last_m2, p->last_m2_len, 0,
+            uint8_t cached_m2[ADAPTX_NOISE_CACHED_M2_MAX];
+            uint16_t cached_m2_len = adaptx_noise_session_copy_cached_message2(
+                &p->session, packet + 12, received_m1_len,
+                cached_m2, sizeof(cached_m2));
+            if (cached_m2_len > 0) {
+                (void)sendto(sock, cached_m2, cached_m2_len, 0,
                              (const struct sockaddr *)from, from_len);
+                memset(cached_m2, 0, sizeof(cached_m2));
                 return 1; /* Exact duplicate: resend cached M2. */
             }
             /* Fresh M1 on an active session requires a non-expired boot-nonce
              * change in HELLO, and responder DH work is rate-limited. */
-            if (p->pending_remote_boot_nonce == 0) return 1;
-            uint32_t now_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
-            if (p->rekey_started &&
-                (uint32_t)(now_ms - p->last_rekey_ms) >= ADAPTX_NOISE_ACTIVE_REKEY_TTL_MS) {
-                p->pending_remote_boot_nonce = 0;
-                p->rekey_started = 0;
-                p->responder_attempt_started = 0;
+            if (p->session.pending_remote_boot_nonce == 0) return 1;
+            uint64_t now_ms = (uint64_t)(esp_timer_get_time() / 1000LL);
+            if (!adaptx_noise_session_responder_allowed(
+                    &p->session, now_ms, ADAPTX_NOISE_ACTIVE_REKEY_TTL_MS,
+                    ADAPTX_NOISE_ACTIVE_RESPONDER_COOLDOWN_MS)) {
                 return 1;
             }
-            if (p->responder_attempt_started &&
-                (uint32_t)(now_ms - p->last_responder_ms) < ADAPTX_NOISE_ACTIVE_RESPONDER_COOLDOWN_MS)
-                return 1;
-            p->last_responder_ms = now_ms;
-            p->responder_attempt_started = 1;
         }
         if (!platform || !platform->random_bytes) return 1;
         uint8_t ephemeral[32], m2[ADAPTX_MAX_PACKET], peer_static[32];
         uint8_t peer_payload[ADAPTX_MAX_PACKET], tx[32], rx[32], hash[32];
         uint16_t peer_payload_len = 0;
         if (platform->random_bytes(ephemeral, sizeof(ephemeral), platform->ctx) != 32) return 1;
-        adaptx_noise_ik_state_t state;
-        memset(&state, 0, sizeof(state));
-        int32_t n = adaptx_noise_ik_responder_respond(&state,
+        adaptx_noise_ik_state_t *state = (adaptx_noise_ik_state_t *)(void *)
+            adaptx_noise_session_handshake_state_ptr(&p->session);
+        adaptx_noise_session_clear_handshake_state(&p->session);
+        int32_t n = adaptx_noise_ik_responder_respond(state,
             s_noise_static_private, s_noise_static_public, ephemeral,
             packet + 12, (uint16_t)(packet_len - 12), NULL, 0,
             m2, sizeof(m2), peer_static, peer_payload, sizeof(peer_payload),
             &peer_payload_len, tx, rx, hash);
         memset(ephemeral, 0, sizeof(ephemeral));
-        bool static_match = n >= 48 && noise_bytes_equal(peer_static, p->remote_static, 32);
+        bool static_match = n >= 48 && noise_bytes_equal(peer_static, p->session.remote_static_public, 32);
         if (!static_match || !noise_trust_check_and_pin(remote_id, peer_static, true)) {
             ESP_LOGW(TAG, "Noise IK responder failed/trust rejected rc=%ld static_match=%u",
                      (long)n, static_match);
-            memset(&state, 0, sizeof(state));
+            adaptx_noise_session_clear_handshake_state(&p->session);
             memset(tx, 0, sizeof(tx)); memset(rx, 0, sizeof(rx));
             memset(hash, 0, sizeof(hash));
             return 1;
         }
-        memset(p->tx_key, 0, sizeof(p->tx_key));
-        memset(p->rx_key, 0, sizeof(p->rx_key));
-        memcpy(p->tx_key, tx, 32); memcpy(p->rx_key, rx, 32);
-        p->active = 1; p->initiator_pending = 0; p->pending_m1_len = 0;
-        memset(p->pending_m1, 0, sizeof(p->pending_m1));
-        p->handshake_retries = 0; p->tx_sequence = 1;
-        p->rx_initialized = 0; p->rx_highest = 0; p->rx_bitmap = 0;
-        if (p->pending_remote_boot_nonce) {
-            p->remote_boot_nonce = p->pending_remote_boot_nonce;
-            p->pending_remote_boot_nonce = 0;
-        }
-        p->last_rekey_ms = 0; p->last_responder_ms = 0;
-        p->rekey_started = 0; p->responder_attempt_started = 0;
-        memset(p->last_m1, 0, sizeof(p->last_m1));
-        memset(p->last_m2, 0, sizeof(p->last_m2));
-        p->last_m1_len = 0; p->last_m2_len = 0;
-        ESP_LOGI(TAG, "Noise IK established responder peer=%016llx", (unsigned long long)p->node_id);
+        adaptx_noise_session_stage_keys(&p->session, tx, rx);
+        adaptx_noise_session_commit(&p->session);
+        memset(tx, 0, sizeof(tx)); memset(rx, 0, sizeof(rx));
+        ESP_LOGI(TAG, "Noise IK established responder peer=%016llx", (unsigned long long)p->session.remote_node_id);
         uint8_t frame[12 + ADAPTX_MAX_PACKET] = {'A','X','M','2'};
         noise_write_u64le(frame + 4, node_id);
         memcpy(frame + 12, m2, (size_t)n);
         uint16_t received_m1_len = (uint16_t)(packet_len - 12);
-        if (received_m1_len <= sizeof(p->last_m1)) {
-            memcpy(p->last_m1, packet + 12, received_m1_len);
-            p->last_m1_len = (uint8_t)received_m1_len;
-            memcpy(p->last_m2, frame, (size_t)(12 + n));
-            p->last_m2_len = (uint16_t)(12 + n);
-        }
+        (void)adaptx_noise_session_cache_responder_messages(
+            &p->session, packet + 12, received_m1_len,
+            frame, (uint16_t)(12 + n));
         (void)sendto(sock, frame, (size_t)(12 + n), 0,
                      (const struct sockaddr *)from, from_len);
         memset(tx, 0, sizeof(tx)); memset(rx, 0, sizeof(rx));
-        memset(hash, 0, sizeof(hash)); memset(&state, 0, sizeof(state));
+        memset(hash, 0, sizeof(hash));
         return 1;
     }
     if (noise_magic(packet, packet_len, "AXM2")) {
         if (packet_len < 12 + 48 || packet_len > 12 + ADAPTX_MAX_PACKET) return 1;
         uint64_t remote_id = noise_read_u64le(packet + 4);
         adaptx_noise_peer_t *p = noise_peer_find(packed_from, packed_len);
-        if (!p || p->node_id != remote_id || !p->initiator_pending) return 1;
+        if (!p || p->session.remote_node_id != remote_id || !p->session.initiator_pending) return 1;
         uint8_t peer_payload[ADAPTX_MAX_PACKET], tx[32], rx[32], hash[32];
         uint16_t peer_payload_len = 0;
-        int32_t n = adaptx_noise_ik_initiator_finish(&p->handshake,
+        int32_t n = adaptx_noise_ik_initiator_finish(
+            (adaptx_noise_ik_state_t *)(void *)adaptx_noise_session_handshake_state_ptr(&p->session),
             packet + 12, (uint16_t)(packet_len - 12),
             peer_payload, sizeof(peer_payload), &peer_payload_len, tx, rx, hash);
         if (n >= 0) {
-            if (noise_trust_check_and_pin(remote_id, p->remote_static, true)) {
-                memset(p->tx_key, 0, sizeof(p->tx_key));
-                memset(p->rx_key, 0, sizeof(p->rx_key));
-                memcpy(p->tx_key, tx, 32); memcpy(p->rx_key, rx, 32);
-                p->active = 1; p->initiator_pending = 0; p->pending_m1_len = 0;
-                memset(p->pending_m1, 0, sizeof(p->pending_m1));
-                p->handshake_retries = 0; p->tx_sequence = 1;
-                p->rx_initialized = 0; p->rx_highest = 0; p->rx_bitmap = 0;
-                if (p->pending_remote_boot_nonce) {
-                    p->remote_boot_nonce = p->pending_remote_boot_nonce;
-                    p->pending_remote_boot_nonce = 0;
-                }
-                p->last_rekey_ms = 0; p->last_responder_ms = 0;
-                p->rekey_started = 0; p->responder_attempt_started = 0;
-                memset(p->last_m1, 0, sizeof(p->last_m1));
-                memset(p->last_m2, 0, sizeof(p->last_m2));
-                p->last_m1_len = 0; p->last_m2_len = 0;
-                ESP_LOGI(TAG, "Noise IK established initiator peer=%016llx", (unsigned long long)p->node_id);
-                memset(&p->handshake, 0, sizeof(p->handshake));
+            if (noise_trust_check_and_pin(remote_id, p->session.remote_static_public, true)) {
+                adaptx_noise_session_stage_keys(&p->session, tx, rx);
+                adaptx_noise_session_commit(&p->session);
+                memset(tx, 0, sizeof(tx)); memset(rx, 0, sizeof(rx));
+                ESP_LOGI(TAG, "Noise IK established initiator peer=%016llx", (unsigned long long)p->session.remote_node_id);
             } else {
-                ESP_LOGW(TAG, "Noise IK initiator trust pin rejected peer=%016llx", (unsigned long long)p->node_id);
+                ESP_LOGW(TAG, "Noise IK initiator trust pin rejected peer=%016llx", (unsigned long long)p->session.remote_node_id);
                 noise_cancel_initiator(p);
             }
         } else {
@@ -900,82 +818,66 @@ static int noise_handle_control(int sock, bool sock_is_v6, uint64_t node_id,
     return 0;
 }
 static void noise_handshake_step(int sock, bool sock_is_v6, uint64_t node_id) {
-    uint32_t now_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+    uint64_t now_ms = (uint64_t)(esp_timer_get_time() / 1000LL);
     for (unsigned i = 0; i < ADAPTX_NOISE_PEER_SLOTS; ++i) {
         adaptx_noise_peer_t *p = &s_noise_peers[i];
         if (!p->used) continue;
-        if (p->initiator_pending && p->pending_m1_len > 0) {
-            bool is_active_rekey = p->active && p->pending_remote_boot_nonce != 0;
-            uint32_t retry_interval_ms = (is_active_rekey && p->handshake_retries > 5u) ? 2000u : 1000u;
-            if ((uint32_t)(now_ms - p->last_m1_ms) < retry_interval_ms) continue;
-            if (p->handshake_retries >= 5u && !p->active) {
-                ESP_LOGW(TAG, "Noise IK handshake timeout peer=%016llx", (unsigned long long)p->node_id);
-                noise_peer_reset_session(p);
-                p->hello_sent = 0;
-                continue;
-            }
-            if (is_active_rekey && p->handshake_retries >= ADAPTX_NOISE_ACTIVE_REKEY_MAX_RETRIES) {
-                /* Stop retrying an unconfirmed rekey while preserving the live
-                 * session; a truly restarted peer can retrigger on its next HELLO. */
-                noise_cancel_initiator(p);
-                p->pending_remote_boot_nonce = 0;
-                p->rekey_started = 0;
-                continue;
-            }
-            if (is_active_rekey)
-                noise_send_hello(sock, sock_is_v6, node_id, p->addr, p->addr_len);
+        uint32_t actions = adaptx_noise_session_maintenance(&p->session, now_ms, 1);
+        if (actions & ADAPTX_NOISE_MAINT_RESET) {
+            ESP_LOGW(TAG, "Noise IK handshake timeout peer=%016llx",
+                     (unsigned long long)p->session.remote_node_id);
+            noise_peer_reset_session(p);
+            continue;
+        }
+        if (actions & ADAPTX_NOISE_MAINT_CANCEL_REKEY) {
+            noise_cancel_initiator(p);
+            adaptx_noise_session_clear_restart(&p->session);
+            continue;
+        }
+        if (actions & ADAPTX_NOISE_MAINT_EXPIRE_RESTART) {
+            adaptx_noise_session_clear_restart(&p->session);
+            continue;
+        }
+        if (actions & ADAPTX_NOISE_MAINT_SEND_HELLO)
+            noise_send_hello(sock, sock_is_v6, node_id, p->addr, p->addr_len);
+        if (actions & ADAPTX_NOISE_MAINT_RETRY_M1) {
             struct sockaddr_storage dst;
             socklen_t dst_len = packed_to_sockaddr(p->addr, p->addr_len, sock_is_v6, &dst);
             if (dst_len) {
-                uint8_t frame[12 + ADAPTX_NOISE_M1_MAX] = {'A','X','M','1'};
-                noise_write_u64le(frame + 4, node_id);
-                memcpy(frame + 12, p->pending_m1, p->pending_m1_len);
-                int sent = sendto(sock, frame, 12u + p->pending_m1_len, 0,
-                                  (struct sockaddr *)&dst, dst_len);
-                if (sent == (int)(12u + p->pending_m1_len)) {
-                    p->handshake_retries++;
-                    p->last_m1_ms = now_ms;
+                uint8_t pending_m1[ADAPTX_NOISE_M1_MAX] = {0};
+                uint16_t pending_m1_len = adaptx_noise_session_copy_pending_message1(
+                    &p->session, pending_m1, sizeof(pending_m1));
+                if (pending_m1_len > 0) {
+                    uint8_t frame[12 + ADAPTX_NOISE_M1_MAX] = {'A','X','M','1'};
+                    noise_write_u64le(frame + 4, node_id);
+                    memcpy(frame + 12, pending_m1, pending_m1_len);
+                    int sent = sendto(sock, frame, 12u + pending_m1_len, 0,
+                                      (struct sockaddr *)&dst, dst_len);
+                    if (sent == (int)(12u + pending_m1_len))
+                        adaptx_noise_session_mark_message1_sent(&p->session, now_ms);
+                    memset(pending_m1, 0, sizeof(pending_m1));
                 }
             }
-            continue;
         }
-        if (p->active) {
-            if (p->pending_remote_boot_nonce && p->rekey_started &&
-                (uint32_t)(now_ms - p->last_rekey_ms) >= ADAPTX_NOISE_ACTIVE_REKEY_TTL_MS) {
-                p->pending_remote_boot_nonce = 0;
-                p->rekey_started = 0;
-                p->responder_attempt_started = 0;
-            }
-            continue;
-        }
-        noise_send_hello(sock, sock_is_v6, node_id, p->addr, p->addr_len);
     }
 }
 
 static bool noise_replay_allowed(const adaptx_noise_peer_t *p, uint64_t seq) {
-    if (!p->rx_initialized || seq > p->rx_highest) return true;
-    uint64_t delta = p->rx_highest - seq;
-    return delta < 64 && (p->rx_bitmap & (UINT64_C(1) << delta)) == 0;
+    return p && adaptx_noise_session_replay_allowed(&p->session, seq) != 0;
 }
 static void noise_replay_commit(adaptx_noise_peer_t *p, uint64_t seq) {
-    if (!p->rx_initialized) {
-        p->rx_initialized = 1; p->rx_highest = seq; p->rx_bitmap = 1; return;
-    }
-    if (seq > p->rx_highest) {
-        uint64_t shift = seq - p->rx_highest;
-        p->rx_bitmap = shift >= 64 ? 1u : (p->rx_bitmap << shift) | 1u;
-        p->rx_highest = seq;
-    } else p->rx_bitmap |= UINT64_C(1) << (p->rx_highest - seq);
+    if (p) (void)adaptx_noise_session_replay_commit(&p->session, seq);
 }
 static int noise_encrypt_packet(const adaptx_platform_t *platform,
                                 uint64_t node_id, const uint8_t *addr, uint8_t addr_len,
                                 const uint8_t *plain, uint16_t plain_len,
                                 uint8_t *out, uint16_t out_max) {
     adaptx_noise_peer_t *p = noise_peer_find(addr, addr_len);
-    if (!p || !p->active || !platform || !platform->crypto_encrypt ||
-        p->tx_sequence == UINT64_MAX || (uint32_t)plain_len + ADAPTX_NOISE_FRAME_OVERHEAD > out_max)
+    if (!p || !p->session.active || !platform || !platform->crypto_encrypt ||
+        (uint32_t)plain_len + ADAPTX_NOISE_FRAME_OVERHEAD > out_max)
         return 0;
-    uint64_t seq = p->tx_sequence++;
+    uint64_t seq;
+    if (!adaptx_noise_session_next_tx(&p->session, &seq)) return 0;
     out[0]='A'; out[1]='X'; out[2]='D'; out[3]='1';
     noise_write_u64le(out + 4, node_id);
     noise_write_u64le(out + 12, seq);
@@ -984,9 +886,12 @@ static int noise_encrypt_packet(const adaptx_platform_t *platform,
     nonce[2]=(uint8_t)(node_id >> 8); nonce[3]=(uint8_t)node_id;
     noise_write_u64le(nonce + 4, seq);
     memcpy(out + ADAPTX_NOISE_FRAME_HEADER, plain, plain_len);
-    int32_t n = platform->crypto_encrypt(p->tx_key, nonce, out, ADAPTX_NOISE_FRAME_HEADER,
+    uint8_t tx_key[32];
+    if (!adaptx_noise_session_copy_tx_key(&p->session, tx_key)) return -1;
+    int32_t n = platform->crypto_encrypt(tx_key, nonce, out, ADAPTX_NOISE_FRAME_HEADER,
         out + ADAPTX_NOISE_FRAME_HEADER, plain_len,
         (uint16_t)(out_max - ADAPTX_NOISE_FRAME_HEADER), platform->ctx);
+    memset(tx_key, 0, sizeof(tx_key));
     memset(nonce, 0, sizeof(nonce));
     return n == (int32_t)(plain_len + 16u) ? (int)(ADAPTX_NOISE_FRAME_HEADER + n) : -1;
 }
@@ -998,7 +903,7 @@ static int noise_decrypt_packet(const adaptx_platform_t *platform,
     uint64_t sender_id = noise_read_u64le(frame + 4);
     uint64_t seq = noise_read_u64le(frame + 12);
     adaptx_noise_peer_t *p = noise_peer_find(addr, addr_len);
-    if (!p || !p->active || p->node_id != sender_id || !platform || !platform->crypto_decrypt ||
+    if (!p || !p->session.active || p->session.remote_node_id != sender_id || !platform || !platform->crypto_decrypt ||
         !noise_replay_allowed(p, seq)) return -1;
     uint16_t cipher_len = (uint16_t)(frame_len - ADAPTX_NOISE_FRAME_OVERHEAD);
     uint8_t aad[ADAPTX_NOISE_FRAME_HEADER], nonce[12];
@@ -1008,8 +913,11 @@ static int noise_decrypt_packet(const adaptx_platform_t *platform,
     noise_write_u64le(nonce + 4, seq);
     memmove(frame, frame + ADAPTX_NOISE_FRAME_HEADER, cipher_len);
     memcpy(frame + cipher_len, frame + ADAPTX_NOISE_FRAME_HEADER + cipher_len, 16);
-    int32_t n = platform->crypto_decrypt(p->rx_key, nonce, aad, sizeof(aad),
+    uint8_t rx_key[32];
+    if (!adaptx_noise_session_copy_rx_key(&p->session, rx_key)) return -1;
+    int32_t n = platform->crypto_decrypt(rx_key, nonce, aad, sizeof(aad),
         frame, (uint16_t)(cipher_len + 16u), platform->ctx);
+    memset(rx_key, 0, sizeof(rx_key));
     memset(nonce, 0, sizeof(nonce));
     if (n != cipher_len) return -1;
     noise_replay_commit(p, seq);
@@ -1017,7 +925,7 @@ static int noise_decrypt_packet(const adaptx_platform_t *platform,
 }
 static void noise_queue_pending(adaptx_noise_peer_t *p, const uint8_t *data,
                                 uint16_t data_len, uint32_t now_ms) {
-    if (!p || p->active || !data || data_len == 0 || data_len > ADAPTX_MAX_PACKET) return;
+    if (!p || p->session.active || !data || data_len == 0 || data_len > ADAPTX_MAX_PACKET) return;
     while (p->pending_data_count > 0 &&
            (uint32_t)(now_ms - p->pending_data_ms[0]) > 5000u) {
         if (p->pending_data_count > 1) {
@@ -1037,7 +945,7 @@ static void noise_queue_pending(adaptx_noise_peer_t *p, const uint8_t *data,
 static void noise_flush_pending(int sock, bool sock_is_v6, uint64_t node_id,
                                 const adaptx_platform_t *platform,
                                 adaptx_noise_peer_t *p, uint32_t now_ms) {
-    if (!p || !p->active || p->pending_data_count == 0) return;
+    if (!p || !p->session.active || p->pending_data_count == 0) return;
     struct sockaddr_storage dst;
     socklen_t dst_len = packed_to_sockaddr(p->addr, p->addr_len, sock_is_v6, &dst);
     if (!dst_len) return;
@@ -1452,7 +1360,7 @@ static void adaptx_task(void* pvParameters) {
                 } else if (!is_stun_packet(rx_buf, rx_len)) {
                     adaptx_noise_peer_t *noise_peer =
                         noise_peer_find(noise_from, noise_from_len);
-                    bool noise_active = noise_peer && noise_peer->active;
+                    bool noise_active = noise_peer && noise_peer->session.active;
                     bool bootstrap_ping = false;
                     if (rx_buf[0] == ADAPTX_MSG_PING) {
                         uint32_t ping_ts = 0;
@@ -1806,7 +1714,7 @@ static void adaptx_task(void* pvParameters) {
                 if (encrypted_len <= 0) {
                     if (!is_bootstrap_pong_packet(out_pkt.data, out_pkt.data_len)) {
                         adaptx_noise_peer_t *pending_peer = noise_peer_get(out_pkt.addr, out_pkt.addr_len);
-                        if (pending_peer && !pending_peer->active)
+                        if (pending_peer && !pending_peer->session.active)
                             noise_queue_pending(pending_peer, out_pkt.data, out_pkt.data_len, now_ms);
                         continue; /* queued for Noise IK; never transmit peer data in plaintext */
                     }
@@ -1974,6 +1882,8 @@ static void adaptx_console_task(void *pvParameters) {
  * ═══════════════════════════════════════════ */
 
 void app_main(void) {
+    adaptx_noise_peer_table_init(&s_noise_peer_table);
+    memset(s_noise_peers, 0, sizeof(s_noise_peers));
     s_app_tx_queue = xQueueCreate(ADAPTX_APP_TX_QUEUE_DEPTH,
                                   sizeof(adaptx_app_tx_item_t));
     if (s_app_tx_queue == NULL) {

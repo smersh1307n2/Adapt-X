@@ -952,6 +952,141 @@ public sealed class WasmCore : IDisposable
     public int X25519Public(int privateKeyPtr, int publicKeyPtr)
         => (int)Fn("adaptx_x25519_public").Invoke(publicKeyPtr, privateKeyPtr)!;
 
+    public void NoiseSessionInit(int slot) => Fn("adaptx_noise_session_slot_init").Invoke(slot);
+    public void NoisePeerTableInit() => Fn("adaptx_noise_peer_table_default_init").Invoke();
+    public int NoisePeerTableAcquire(ulong nowMs, uint protectedMask)
+        => (int)Fn("adaptx_noise_peer_table_default_acquire").Invoke(unchecked((long)nowMs), (int)protectedMask)!;
+    public bool NoisePeerTableTouch(int slot, ulong nowMs)
+        => (int)Fn("adaptx_noise_peer_table_default_touch").Invoke(slot, unchecked((long)nowMs))! != 0;
+    public void NoiseSessionDeactivate(int slot) => Fn("adaptx_noise_session_slot_deactivate").Invoke(slot);
+    public bool NoiseSessionSetRemoteIdentity(int slot, ulong remoteNodeId, byte[] remoteStaticPublic)
+    {
+        if (remoteNodeId == 0 || remoteStaticPublic.Length != 32)
+            throw new ArgumentOutOfRangeException(nameof(remoteStaticPublic));
+        int buffer = WireGetBuf() + 1024;
+        WriteBytes(buffer, remoteStaticPublic);
+        return (int)Fn("adaptx_noise_session_slot_set_remote_identity").Invoke(
+            slot, unchecked((long)remoteNodeId), buffer)! != 0;
+    }
+    public void NoiseSessionClearRemoteIdentity(int slot)
+        => Fn("adaptx_noise_session_slot_clear_remote_identity").Invoke(slot);
+    public ulong NoiseSessionRemoteNodeId(int slot)
+        => unchecked((ulong)(long)Fn("adaptx_noise_session_slot_remote_node_id").Invoke(slot)!);
+    public ulong NoiseSessionRemoteBootNonce(int slot)
+        => unchecked((ulong)(long)Fn("adaptx_noise_session_slot_remote_boot_nonce").Invoke(slot)!);
+    public void NoiseSessionSetRemoteBootNonce(int slot, ulong nonce)
+        => Fn("adaptx_noise_session_slot_set_remote_boot_nonce").Invoke(slot, unchecked((long)nonce));
+    public ulong NoiseSessionPendingRemoteBootNonce(int slot)
+        => unchecked((ulong)(long)Fn("adaptx_noise_session_slot_pending_remote_boot_nonce").Invoke(slot)!);
+    public void NoiseSessionSetPendingRemoteBootNonce(int slot, ulong nonce)
+        => Fn("adaptx_noise_session_slot_set_pending_remote_boot_nonce").Invoke(slot, unchecked((long)nonce));
+    public byte[]? NoiseSessionGetRemoteStaticPublic(int slot)
+    {
+        int buffer = WireGetBuf() + 1024;
+        int result = (int)Fn("adaptx_noise_session_slot_copy_remote_static_public").Invoke(slot, buffer)!;
+        return result != 0 ? ReadBytes(buffer, 32) : null;
+    }
+    public bool NoiseSessionStageKeys(int slot, byte[] tx, byte[] rx)
+    {
+        if (tx.Length != 32 || rx.Length != 32) throw new ArgumentOutOfRangeException(nameof(tx));
+        int txPtr = WireGetBuf() + 1024;
+        int rxPtr = txPtr + 32;
+        WriteBytes(txPtr, tx); WriteBytes(rxPtr, rx);
+        return (int)Fn("adaptx_noise_session_slot_stage_keys").Invoke(slot, txPtr, rxPtr)! != 0;
+    }
+    public byte[]? NoiseSessionGetTxKey(int slot)
+    {
+        int ptr = WireGetBuf() + 1024;
+        return (int)Fn("adaptx_noise_session_slot_copy_tx_key").Invoke(slot, ptr)! != 0 ? ReadBytes(ptr, 32) : null;
+    }
+    public byte[]? NoiseSessionGetRxKey(int slot)
+    {
+        int ptr = WireGetBuf() + 1024;
+        return (int)Fn("adaptx_noise_session_slot_copy_rx_key").Invoke(slot, ptr)! != 0 ? ReadBytes(ptr, 32) : null;
+    }
+    public void NoiseSessionCommit(int slot) => Fn("adaptx_noise_session_slot_commit").Invoke(slot);
+    public ulong NoiseSessionNextTx(int slot)
+        => unchecked((ulong)(long)Fn("adaptx_noise_session_slot_next_tx").Invoke(slot)!);
+    public bool NoiseSessionReplayAllowed(int slot, ulong sequence)
+        => (int)Fn("adaptx_noise_session_slot_replay_allowed").Invoke(slot, unchecked((long)sequence))! != 0;
+    public bool NoiseSessionReplayCommit(int slot, ulong sequence)
+        => (int)Fn("adaptx_noise_session_slot_replay_commit").Invoke(slot, unchecked((long)sequence))! != 0;
+    public bool NoiseSessionHelloDue(int slot, ulong nowMs, ulong intervalMs)
+        => (int)Fn("adaptx_noise_session_slot_hello_due").Invoke(slot, unchecked((long)nowMs), unchecked((long)intervalMs))! != 0;
+    public void NoiseSessionMarkHelloSent(int slot, ulong nowMs)
+        => Fn("adaptx_noise_session_slot_mark_hello_sent").Invoke(slot, unchecked((long)nowMs));
+    public void NoiseSessionBeginInitiator(int slot)
+        => Fn("adaptx_noise_session_slot_begin_initiator").Invoke(slot);
+    public void NoiseSessionCancelInitiator(int slot)
+        => Fn("adaptx_noise_session_slot_cancel_initiator").Invoke(slot);
+    public void NoiseSessionMarkMessage1Sent(int slot, ulong nowMs)
+        => Fn("adaptx_noise_session_slot_mark_message1_sent").Invoke(slot, unchecked((long)nowMs));
+    public bool NoiseSessionNoteRemoteRestart(int slot, ulong nowMs, ulong cooldownMs)
+        => (int)Fn("adaptx_noise_session_slot_note_remote_restart").Invoke(slot, unchecked((long)nowMs), unchecked((long)cooldownMs))! != 0;
+    public bool NoiseSessionResponderAllowed(int slot, ulong nowMs, ulong ttlMs, ulong cooldownMs)
+        => (int)Fn("adaptx_noise_session_slot_responder_allowed").Invoke(slot, unchecked((long)nowMs), unchecked((long)ttlMs), unchecked((long)cooldownMs))! != 0;
+    public uint NoiseSessionMaintenance(int slot, ulong nowMs, bool remoteKeyKnown)
+        => unchecked((uint)(int)Fn("adaptx_noise_session_slot_maintenance").Invoke(slot, unchecked((long)nowMs), remoteKeyKnown ? 1 : 0)!);
+    public bool NoiseSessionIsInitiatorPending(int slot)
+        => (int)Fn("adaptx_noise_session_slot_is_initiator_pending").Invoke(slot)! != 0;
+    public bool NoiseSessionIsRestartPending(int slot)
+        => (int)Fn("adaptx_noise_session_slot_is_restart_pending").Invoke(slot)! != 0;
+    public void NoiseSessionClearRestart(int slot)
+        => Fn("adaptx_noise_session_slot_clear_restart").Invoke(slot);
+    public uint NoiseSessionRetryCount(int slot)
+        => unchecked((uint)(int)Fn("adaptx_noise_session_slot_retry_count").Invoke(slot)!);
+    public int NoiseSessionHandshakeStatePtr(int slot)
+        => (int)Fn("adaptx_noise_session_slot_handshake_state_ptr").Invoke(slot)!;
+    public void NoiseSessionClearHandshakeState(int slot)
+        => Fn("adaptx_noise_session_slot_clear_handshake_state").Invoke(slot);
+    public void NoiseSessionSetPendingMessage1(int slot, byte[] message1)
+    {
+        if (message1.Length is 0 or > 128)
+            throw new ArgumentOutOfRangeException(nameof(message1), "Noise M1 length is invalid.");
+        int buffer = WireGetBuf() + 1024;
+        if (buffer + 128 > WireGetBuf() + WireGetBufSize())
+            throw new InvalidOperationException("WASM wire buffer is too small for pending Noise M1.");
+        WriteBytes(buffer, message1);
+        int result = (int)Fn("adaptx_noise_session_slot_set_pending_message1").Invoke(
+            slot, buffer, message1.Length)!;
+        if (result == 0) throw new InvalidOperationException("Shared C session rejected pending Noise M1.");
+    }
+    public byte[]? NoiseSessionGetPendingMessage1(int slot)
+    {
+        int buffer = WireGetBuf() + 1024;
+        if (buffer + 128 > WireGetBuf() + WireGetBufSize())
+            throw new InvalidOperationException("WASM wire buffer is too small for pending Noise M1.");
+        int length = (int)Fn("adaptx_noise_session_slot_copy_pending_message1").Invoke(
+            slot, buffer, 128)!;
+        return length is > 0 and <= 128 ? ReadBytes(buffer, length) : null;
+    }
+
+    public void NoiseSessionCacheResponderMessages(int slot, byte[] message1, byte[] message2)
+    {
+        if (message1.Length is 0 or > 128 || message2.Length is 0 or > 524)
+            throw new ArgumentOutOfRangeException(nameof(message1), "Noise responder cache packet length is invalid.");
+        int buffer = WireGetBuf() + 1024;
+        if (buffer + 128 + 524 > WireGetBuf() + WireGetBufSize())
+            throw new InvalidOperationException("WASM wire buffer is too small for Noise responder cache.");
+        WriteBytes(buffer, message1);
+        WriteBytes(buffer + 128, message2);
+        int result = (int)Fn("adaptx_noise_session_slot_cache_responder_messages").Invoke(
+            slot, buffer, message1.Length, buffer + 128, message2.Length)!;
+        if (result == 0) throw new InvalidOperationException("Noise responder cache rejected the packet pair.");
+    }
+
+    public byte[]? NoiseSessionGetCachedResponderMessage2(int slot, byte[] message1)
+    {
+        if (message1.Length is 0 or > 128) return null;
+        int buffer = WireGetBuf() + 1024;
+        if (buffer + 128 + 524 > WireGetBuf() + WireGetBufSize())
+            throw new InvalidOperationException("WASM wire buffer is too small for Noise responder cache.");
+        WriteBytes(buffer, message1);
+        int length = (int)Fn("adaptx_noise_session_slot_copy_cached_message2").Invoke(
+            slot, buffer, message1.Length, buffer + 128, 524)!;
+        return length is > 0 and <= 524 ? ReadBytes(buffer + 128, length) : null;
+    }
+
     public int NoiseIkInitiatorStart(int statePtr,
         int localStaticPrivatePtr, int localStaticPublicPtr,
         int responderStaticPublicPtr, int ephemeralPrivatePtr,

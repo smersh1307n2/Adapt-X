@@ -28,6 +28,9 @@
 #define ADAPTX_EXPORT(name) __attribute__((export_name(name)))
 #endif
 
+#include "adapt_x_noise_session.h"
+#include "adapt_x_noise_peer_table.h"
+
 /* === Neighbor flags (bitmask in adaptx_neighbor_t.flags) === */
 #define ADAPTX_FLAG_VIA_RELAY    0x01  /* Connection is relayed, not direct */
 #define ADAPTX_FLAG_CAN_RELAY    0x02  /* This neighbor can act as relay */
